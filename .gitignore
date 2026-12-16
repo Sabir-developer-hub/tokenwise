@@ -1,0 +1,9 @@
+build/
+.venv/
+__pycache__/
+*.tw
+*.bin
+models/
+.vs/
+.vscode/
+out/
