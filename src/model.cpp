@@ -144,12 +144,15 @@ Model Model::load(const std::string& path) {
         Tensor t;
         t.name = r.str(r.get<uint16_t>());
         auto dtype = r.get<uint8_t>();
-        if (dtype > 1) throw ModelError(t.name + ": unsupported dtype " + std::to_string(dtype));
+        if (dtype > 3) throw ModelError(t.name + ": unsupported dtype " + std::to_string(dtype));
         t.dtype = static_cast<DType>(dtype);
         uint8_t ndim = r.get<uint8_t>();
         for (uint8_t d = 0; d < ndim; ++d) t.shape.push_back(r.get<uint32_t>());
         auto offset = r.get<uint64_t>();
         auto nbytes = r.get<uint64_t>();
+        if ((t.dtype == DType::Q8_0 || t.dtype == DType::Q4_0) &&
+            (t.shape.size() != 2 || t.shape[1] % kBlock != 0))
+            throw ModelError(t.name + ": quantized tensors must be matrices with rows in whole blocks");
         if (offset % 64 != 0 || offset + nbytes > m.size_ || nbytes != t.nbytes())
             throw ModelError(t.name + ": bad offset or size");
         t.data = m.base_ + offset;
@@ -158,17 +161,17 @@ Model Model::load(const std::string& path) {
 
     const uint32_t dim = c.dim, hid = c.hidden_dim, q = c.n_heads * c.head_dim(),
                    kv = c.kv_dim(), vocab = c.vocab_size;
-    m.tok_embeddings = m.expect("tok_embeddings", {vocab, dim});
+    m.tok_embeddings = m.matrix("tok_embeddings", vocab, dim);
     m.norm = m.expect("norm", {dim});
-    m.output = c.tied_embeddings ? m.tok_embeddings : m.expect("output", {vocab, dim});
+    m.output = c.tied_embeddings ? m.tok_embeddings : m.matrix("output", vocab, dim);
     for (int i = 0; i < c.n_layers; ++i) {
         const std::string p = "layers." + std::to_string(i) + ".";
         m.layers.push_back(Layer{
-            m.expect(p + "attn_norm", {dim}), m.expect(p + "wq", {q, dim}),
-            m.expect(p + "wk", {kv, dim}), m.expect(p + "wv", {kv, dim}),
-            m.expect(p + "wo", {dim, q}), m.expect(p + "ffn_norm", {dim}),
-            m.expect(p + "w_gate", {hid, dim}), m.expect(p + "w_up", {hid, dim}),
-            m.expect(p + "w_down", {dim, hid})});
+            m.expect(p + "attn_norm", {dim}), m.matrix(p + "wq", q, dim),
+            m.matrix(p + "wk", kv, dim), m.matrix(p + "wv", kv, dim),
+            m.matrix(p + "wo", dim, q), m.expect(p + "ffn_norm", {dim}),
+            m.matrix(p + "w_gate", hid, dim), m.matrix(p + "w_up", hid, dim),
+            m.matrix(p + "w_down", dim, hid)});
     }
     return m;
 }
@@ -188,10 +191,51 @@ const float* Model::expect(const std::string& name, std::vector<uint32_t> shape)
     return static_cast<const float*>(t.data);
 }
 
+Weight Model::matrix(const std::string& name, uint32_t rows, uint32_t cols) const {
+    const Tensor& t = tensor(name);
+    if (t.dtype == DType::U8) throw ModelError(name + " is not a weight matrix");
+    if (t.shape != std::vector<uint32_t>{rows, cols})
+        throw ModelError(name + " has shape " + shape_str(t.shape) + ", expected " +
+                         shape_str({rows, cols}));
+    return Weight{t.data, t.dtype, static_cast<int>(rows), static_cast<int>(cols)};
+}
+
+size_t row_bytes(DType t, size_t cols) {
+    switch (t) {
+        case DType::F32: return cols * 4;
+        case DType::U8: return cols;
+        case DType::Q8_0: return cols / kBlock * (4 + kBlock);
+        case DType::Q4_0: return cols / kBlock * (4 + kBlock / 2);
+    }
+    return 0;
+}
+
+const char* dtype_name(DType t) {
+    switch (t) {
+        case DType::F32: return "f32";
+        case DType::U8: return "u8";
+        case DType::Q8_0: return "q8_0";
+        case DType::Q4_0: return "q4_0";
+    }
+    return "?";
+}
+
+size_t Tensor::nbytes() const {
+    if (shape.empty()) return 0;
+    const size_t cols = shape.back();
+    return numel() / cols * row_bytes(dtype, cols);
+}
+
+std::string Model::formats() const {
+    const std::string layer = dtype_name(layers.at(0).wq.type), emb = dtype_name(tok_embeddings.type);
+    if (layer == emb) return layer;
+    return layer + " layers, " + emb + " embeddings";
+}
+
 size_t Model::parameters() const {
     size_t n = 0;
     for (const auto& [_, t] : tensors_)
-        if (t.dtype == DType::F32) n += t.numel();
+        if (t.dtype != DType::U8) n += t.numel();
     return n;
 }
 

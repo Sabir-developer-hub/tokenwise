@@ -6,15 +6,19 @@
 //   tokenwise tokenize MODEL.tw --text "Hello"
 //   tokenwise logits MODEL.tw --tokens 1,2,3 --out logits.bin   (for checking against HF)
 //   tokenwise bench MODEL.tw [--prompt-len N] [--steps N] [--no-batch]
+//   tokenwise perplexity MODEL.tw --file TEXT [--window N] [--max-tokens N]
 //
 // options: --steps N  --temp T  --top-p P  --seed S  --ctx N  --system TEXT  --tokens IDS
 //          --threads N
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -39,10 +43,10 @@ namespace {
 using clock_type = std::chrono::steady_clock;
 
 struct Args {
-    std::string cmd, path, prompt, text, system, out;
+    std::string cmd, path, prompt, text, system, out, file;
     std::vector<int> tokens;
     bool chat = false, has_system = false, no_batch = false;
-    int steps = 256, ctx = 0, threads = 0, prompt_len = 128;
+    int steps = 256, ctx = 0, threads = 0, prompt_len = 128, window = 512, max_tokens = 0;
     tw::SamplerOptions sampling;
 };
 
@@ -55,6 +59,7 @@ int usage() {
                  "  tokenwise tokenize MODEL.tw --text TEXT\n"
                  "  tokenwise logits MODEL.tw --tokens IDS --out FILE\n"
                  "  tokenwise bench MODEL.tw [--prompt-len N] [--steps N] [--no-batch]\n"
+                 "  tokenwise perplexity MODEL.tw --file TEXT [--window N] [--max-tokens N]\n"
                  "options: --steps N  --temp T  --top-p P  --seed S  --ctx N  --system TEXT\n"
                  "         --threads N (default: %d here)\n", tw::default_threads());
     return 2;
@@ -120,6 +125,7 @@ int info(const tw::Model& m, const std::optional<tw::Tokenizer>& tok) {
     std::printf("context       %d\n", c.max_seq_len);
     std::printf("rope_theta    %g\n", c.rope_theta);
     std::printf("tied output   %s\n", c.tied_embeddings ? "yes" : "no");
+    std::printf("weights       %s\n", m.formats().c_str());
     std::printf("tokenizer     %s\n",
                 tok ? (tok->has_chat() ? "byte-level BPE, chat format" : "byte-level BPE") : "none");
     return 0;
@@ -283,6 +289,42 @@ int bench(const tw::Model& m, const Args& a, double load_ms) {
     return 0;
 }
 
+// How surprised the model is by a text: exp(mean negative log-likelihood of each token
+// given the ones before it). Lower is better; it is the standard way to measure what
+// quantization costs. The text is scored in independent windows of --window tokens.
+int perplexity(const tw::Model& m, const std::optional<tw::Tokenizer>& tok, const Args& a) {
+    if (a.file.empty()) return usage();
+    std::ifstream f(a.file, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot read " + a.file);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::vector<int> ids = need_tokenizer(tok).encode(text, false);
+    if (a.max_tokens > 0 && static_cast<int>(ids.size()) > a.max_tokens) ids.resize(a.max_tokens);
+    const int vocab = m.config.vocab_size, window = a.window;
+    tw::Transformer t(m, window);
+    std::vector<float> logits(static_cast<size_t>(window) * vocab);
+    double nll = 0;
+    size_t scored = 0;
+    const auto t0 = clock_type::now();
+    for (size_t start = 0; start + 1 < ids.size(); start += window) {
+        const int len = static_cast<int>(std::min<size_t>(window, ids.size() - start));
+        if (len < 2) break;
+        t.reset();
+        t.forward_batch(ids.data() + start, len, logits.data());
+        for (int i = 0; i + 1 < len; ++i) {
+            const float* l = logits.data() + static_cast<size_t>(i) * vocab;
+            const float mx = *std::max_element(l, l + vocab);
+            double sum = 0;
+            for (int v = 0; v < vocab; ++v) sum += std::exp(static_cast<double>(l[v] - mx));
+            nll += std::log(sum) + mx - l[ids[start + i + 1]];
+            ++scored;
+        }
+    }
+    const double secs = std::chrono::duration<double>(clock_type::now() - t0).count();
+    std::printf("perplexity=%.4f tokens=%zu window=%d formats=%s seconds=%.1f\n",
+                std::exp(nll / static_cast<double>(scored)), scored, window, m.formats().c_str(), secs);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -313,6 +355,9 @@ int main(int argc, char** argv) {
             else if (s == "--threads") a.threads = std::stoi(value());
             else if (s == "--prompt-len") a.prompt_len = std::stoi(value());
             else if (s == "--no-batch") a.no_batch = true;
+            else if (s == "--file") a.file = value();
+            else if (s == "--window") a.window = std::stoi(value());
+            else if (s == "--max-tokens") a.max_tokens = std::stoi(value());
             else if (s == "--temp") a.sampling.temperature = std::stof(value());
             else if (s == "--top-p") a.sampling.top_p = std::stof(value());
             else if (s == "--seed") a.sampling.seed = std::stoull(value());
@@ -334,6 +379,7 @@ int main(int argc, char** argv) {
         if (a.cmd == "chat") return chat(m, tok, a);
         if (a.cmd == "tokenize") return tokenize(tok, a);
         if (a.cmd == "logits") return logits(m, a);
+        if (a.cmd == "perplexity") return perplexity(m, tok, a);
         return usage();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

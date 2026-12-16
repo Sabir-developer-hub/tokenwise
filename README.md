@@ -9,7 +9,7 @@ $ tokenwise generate models/smollm2-135m.tw --chat --prompt "What is the capital
 The capital of France is Paris.
 ```
 
-**Status:** milestone 3 of 6 (see the [roadmap](#roadmap)). It runs [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) with its own tokenizer and chat format, and matches Hugging Face token for token. On a 15 W laptop CPU it is **9.8x faster at generating and 40x faster at reading prompts** than the first working version.
+**Status:** milestone 4 of 6 (see the [roadmap](#roadmap)). It runs [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) with its own tokenizer and chat format, and matches Hugging Face token for token. On a 15 W laptop CPU it is **9.8x faster at generating and 40x faster at reading prompts** than the first working version. 8-bit weights make the model **3.5x smaller at +0.6% perplexity**.
 
 ## Why
 
@@ -82,13 +82,31 @@ Generating a token reads every weight once, so it is limited by memory bandwidth
 
 Batched and token-by-token processing agree to within 2e-6, and after all of this the engine still matches Hugging Face on every token (169/169, 163/163). The CPU ran at about 1.7 GHz under load (power-limited), so absolute speeds are modest. The ratios are what this table is for.
 
+## Quantization
+
+Weights can be stored in 8 or 4 bits (`--quant q8_0|q4_0` when exporting), in blocks of 32 values with one scale each. Activations are rounded to int8 at the same moment, so each block's dot product is an exact integer sum. With AVX2 that is 32 multiply-adds in three instructions (`maddubs`, `madd`, convert). The NumPy reference applies the same rounding, so the quantized test models are checked to within 2e-6 too. Results ([`evals/quantization.md`](evals/quantization.md); perplexity on 8,176 WikiText-2 test tokens, lower is better):
+
+| weights | file | perplexity | generation tok/s, 8 threads | 1 thread | same tokens as float32 |
+|---|---|---|---|---|---|
+| float32 | 539 MB | 27.56 | 20.8 | 10.3 | 384/384 |
+| q8_0 | 153 MB (28%) | 27.73 (+0.6%) | **28.7 (1.38x)** | 11.9 | 272/384 |
+| q4_0 layers, q8_0 embeddings | 99 MB (18%) | 34.54 (+25%) | 24.0 (1.16x) | 9.8 | 38/384 |
+| q4_0 | 85 MB (16%) | 39.35 (+43%) | 26.0 (1.25x) | 9.2 | 31/384 |
+
+What this shows:
+
+- **8-bit is nearly free**: 3.5x smaller and 1.4x faster for a 0.6% rise in perplexity. Its greedy output follows float32 for 272 of 384 tokens. That is a strict test: the first near-tie that flips changes everything after it.
+- **4-bit is too lossy for a model this small** (+25 to +43%). Keeping the embeddings, which double as the output layer, at 8 bits recovers about 40% of that loss for 14 MB.
+- **Speed depends on what limits the CPU.** With 8 threads, memory traffic matters and smaller weights help. On one thread this 1.7 GHz core is limited by arithmetic, and the formats are about even, because 4-bit values cost extra work to unpack. Larger models, which stream more weights per token, are where quantization buys the most speed.
+- **Two first attempts that didn't work, measured and replaced.** Expanding quantized weights to float before multiplying made 8-bit and 4-bit *slower* than float32: 4x the arithmetic for each weight. Integer dot products fixed generation speed, but rounding the activations on one thread, with a rounding call the compiler did not inline, then halved prompt speed. Vectorising that rounding (`_mm256_round_ps`, bit-identical to the portable version, which the tests check) and splitting it across threads fixed it.
+
 ## What's inside
 
 | file | what it does |
 |---|---|
 | `src/model.*` | Memory-maps the `.tw` file: header, model shape, a table of named tensors, 64-byte-aligned data. Checks every shape before use. |
 | `src/ops.*` | RMSNorm, rotary embeddings, softmax, SwiGLU, threaded matrix products |
-| `src/kernels*.cpp` | AVX2/FMA and portable dot-product and 2x4 tile kernels, picked at runtime |
+| `src/kernels*.cpp` | AVX2/FMA and portable kernels, picked at runtime: float32 dot products and 2x4 tiles, int8 x Q8_0/Q4_0 integer dot products and tiles, activation rounding |
 | `src/threads.*` | Thread pool with deterministic splits |
 | `src/transformer.*` | Batched forward pass with a KV cache, so each new token attends to the cached keys and values instead of recomputing them |
 | `src/tokenizer.*` | Byte-level BPE: special tokens, digit splitting, the GPT-2 pattern, merges by rank; chat prompts; streaming decode that never splits a UTF-8 character |
@@ -98,6 +116,7 @@ Batched and token-by-token processing agree to within 2e-6, and after all of thi
 | `python/export_hf.py` | Hugging Face model to `.tw`: reads safetensors directly (bf16 too), converts the tokenizer, refuses architectures it can't run yet |
 | `python/check_hf.py` | Compares logits and greedy output with `transformers` |
 | `scripts/bench.py` | The speed table above |
+| `scripts/quant_eval.py`, `python/get_wikitext.py` | The quantization table: size, perplexity, speed, agreement |
 
 ## Build and run
 
@@ -118,6 +137,11 @@ python python/export_hf.py export HuggingFaceTB/SmolLM2-135M-Instruct models/smo
 ./build/tokenwise generate models/smollm2-135m.tw --prompt "The three primary colors are" --steps 40
 ./build/tokenwise generate models/smollm2-135m.tw --chat --prompt "Write a haiku about the sea." --temp 0.7 --top-p 0.9
 ./build/tokenwise bench models/smollm2-135m.tw --threads 8
+
+# 8-bit weights (153 MB), and perplexity on WikiText-2
+python python/export_hf.py export HuggingFaceTB/SmolLM2-135M-Instruct models/smollm2-135m-q8.tw --quant q8_0
+python python/get_wikitext.py
+./build/tokenwise perplexity models/smollm2-135m-q8.tw --file evals/data/wikitext2-test.txt --max-tokens 8192
 ```
 
 In `chat`, the KV cache keeps the conversation, so each turn only processes the new message. The exporter takes other Llama-family models too. It refuses the ones tokenwise can't run yet (biases in attention, RoPE scaling, a different head size, other tokenizer types) and says why.
@@ -127,7 +151,7 @@ In `chat`, the KV cache keeps the conversation, so each turn only processes the 
 - [x] **M1 Core engine**: model file and loader, Llama forward pass (RMSNorm, RoPE, grouped-query attention, KV cache, SwiGLU), sampling, checked against a NumPy reference
 - [x] **M2 Real model**: export a Hugging Face model (SmolLM2), its byte-level BPE tokenizer in C++, chat; tokens and logits match the original
 - [x] **M3 Speed**: threads, AVX2/FMA kernels, batched prompts, memory-mapped weights; tokens per second before and after
-- [ ] **M4 Quantization**: 8-bit and 4-bit weights; speed and memory against the quality lost (perplexity)
+- [x] **M4 Quantization**: 8-bit and 4-bit weights with integer kernels; size, speed and agreement against the quality lost (perplexity)
 - [ ] **M5 Serving**: an OpenAI-compatible HTTP server with streaming, so [routewise](https://github.com/Sabir-developer-hub/routewise) can route to it
 - [ ] **M6 Benchmarks**: comparison with a reference runtime, and a write-up
 

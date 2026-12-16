@@ -4,15 +4,17 @@
 
 #include <cstddef>
 
+#include "model.h"
+
 namespace tw::ops {
 
-// out[rows] = W[rows, cols] @ x[cols], W row-major.
-void matvec(float* out, const float* W, const float* x, int rows, int cols);
+// out[n, rows] = X[n, cols] @ W[rows, cols]^T: the same weights applied to n vectors, in
+// whatever format W is stored. Each weight row is read once and used for all n, which is
+// what makes batched prompt processing faster than feeding tokens one by one.
+void matmul(float* out, const Weight& W, const float* X, int n);
 
-// out[n, rows] = X[n, cols] @ W[rows, cols]^T: the same weights applied to n vectors.
-// Each weight row is read once and used for all n, which is what makes batched prompt
-// processing faster than feeding tokens one by one.
-void matmul(float* out, const float* W, const float* X, int n, int rows, int cols);
+// out[cols] = row r of W, as floats (embedding lookup).
+void row(float* out, const Weight& W, int r);
 
 // out = x / sqrt(mean(x^2) + eps) * weight
 void rmsnorm(float* out, const float* x, const float* weight, int n, float eps);

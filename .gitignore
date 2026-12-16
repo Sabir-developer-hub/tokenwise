@@ -7,3 +7,4 @@ models/
 .vs/
 .vscode/
 out/
+evals/data/

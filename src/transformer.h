@@ -21,7 +21,9 @@ class Transformer {
     const float* forward(int token, int pos);
 
     // Feed n tokens at the next positions; logits for the token after the last one.
-    const float* forward_batch(const int* tokens, int n);
+    // all_logits: if given, receives [n][vocab] logits, one row per position (for scoring
+    // text, as in perplexity).
+    const float* forward_batch(const int* tokens, int n, float* all_logits = nullptr);
 
     // Forget the cached positions (start a new sequence).
     void reset() { next_pos_ = 0; }

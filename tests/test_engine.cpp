@@ -3,6 +3,7 @@
 // pick the same tokens. Run with the fixture folder as the only argument.
 
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -103,7 +104,7 @@ void test_ops() {
     CHECK(std::fabs(r[0] * r[0] + r[2] * r[2] - 10) < 1e-4f);
 
     float W[6] = {1, 2, 3, 4, 5, 6}, v[3] = {1, 0, -1}, mv[2];
-    tw::ops::matvec(mv, W, v, 2, 3);
+    tw::ops::matmul(mv, tw::Weight{W, tw::DType::F32, 2, 3}, v, 1);
     CHECK(mv[0] == -2 && mv[1] == -2);
 }
 
@@ -152,6 +153,63 @@ void test_kernels() {
     }
 }
 
+// Quantized rows: the integer kernels must equal the block format spelled out value by
+// value (ops::row) times the activations after int8 rounding (quantize_row).
+void test_quantized_kernels() {
+    uint64_t r = 99;
+    auto next = [&] {
+        r = r * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>(r >> 33);
+    };
+    const int cols = 96, rows = 2, blocks = cols / tw::kBlock;
+    std::vector<float> x(4 * cols);
+    for (auto& v : x) v = (next() % 2001) / 1000.0f - 1.0f;
+    std::vector<int8_t> xq(4 * cols);
+    std::vector<float> xd(4 * blocks), xr(4 * cols);
+    for (int t = 0; t < 4; ++t) tw::kernels::quantize_row(x.data() + t * cols, cols, xq.data() + t * cols, xd.data() + t * blocks);
+    for (const char* name : {"scalar", "avx2"}) {  // every quantizer gives identical bytes
+        if (!tw::kernels::select(name)) continue;
+        std::vector<int8_t> q2(4 * cols);
+        std::vector<float> d2(4 * blocks);
+        tw::kernels::active().quantize(x.data(), 4 * cols, q2.data(), d2.data());
+        CHECK(q2 == xq);
+        CHECK(d2 == xd);
+    }
+    for (int i = 0; i < 4 * cols; ++i) {
+        xr[i] = xq[i] * xd[i / tw::kBlock];
+        CHECK(std::fabs(xr[i] - x[i]) <= xd[i / tw::kBlock] * 0.5f + 1e-7f);  // rounding error
+    }
+    for (auto type : {tw::DType::Q8_0, tw::DType::Q4_0}) {
+        const size_t rb = tw::row_bytes(type, cols), bb = tw::row_bytes(type, tw::kBlock);
+        std::vector<uint8_t> data(rows * rb);
+        for (auto& v : data) v = static_cast<uint8_t>(next());
+        for (size_t blk = 0; blk < data.size() / bb; ++blk) {  // sane scales, int8 values in -127..127
+            const float d = 0.01f + (next() % 100) / 1000.0f;
+            std::memcpy(data.data() + blk * bb, &d, 4);
+            if (type == tw::DType::Q8_0)
+                for (int i = 0; i < tw::kBlock; ++i)
+                    if (data[blk * bb + 4 + i] == 0x80) data[blk * bb + 4 + i] = 0x81;
+        }
+        const tw::Weight w{data.data(), type, rows, cols};
+        std::vector<float> dense(rows * cols);
+        for (int i = 0; i < rows; ++i) tw::ops::row(dense.data() + i * cols, w, i);
+        const int fmt = type == tw::DType::Q8_0 ? tw::kernels::Q8_0 : tw::kernels::Q4_0;
+        for (const char* name : {"scalar", "avx2"}) {
+            if (!tw::kernels::select(name)) continue;
+            const auto& k = tw::kernels::active();
+            float tile[8];
+            k.qtile[fmt](data.data(), rb, xq.data(), xd.data(), cols, tile);
+            for (int i = 0; i < rows; ++i)
+                for (int t = 0; t < 4; ++t) {
+                    double want = 0;
+                    for (int c = 0; c < cols; ++c) want += static_cast<double>(dense[i * cols + c]) * xr[t * cols + c];
+                    CHECK(std::fabs(k.qdot[fmt](w.row(i), xq.data() + t * cols, xd.data() + t * blocks, cols) - want) < 1e-4);
+                    CHECK(std::fabs(tile[i * 4 + t] - want) < 1e-4);
+                }
+        }
+    }
+}
+
 // Batched prompt processing must give what feeding one token at a time gives, also when
 // the prompt is longer than one batch, and threads must not change a single bit.
 void test_batch_and_threads(const std::string& dir) {
@@ -180,6 +238,19 @@ void test_batch_and_threads(const std::string& dir) {
     std::printf("  batched vs one at a time (150 tokens): max |logit difference| = %.2e\n", worst);
     CHECK(worst < 1e-5f);
     CHECK(run(true, 4) == batched);   // bit for bit
+
+    // logits for every position of a batch match feeding the tokens one at a time
+    {
+        tw::Transformer seq(m), bat(m);
+        std::vector<float> all(static_cast<size_t>(n) * vocab);
+        bat.forward_batch(tokens.data(), n, all.data());
+        float w = 0;
+        for (int i = 0; i < n; ++i) {
+            const float* l = seq.forward(tokens[i], i);
+            for (int v = 0; v < vocab; ++v) w = std::fmax(w, std::fabs(l[v] - all[static_cast<size_t>(i) * vocab + v]));
+        }
+        CHECK(w < 1e-5f);
+    }
     CHECK(run(false, 3) == one);
     tw::set_threads(tw::default_threads());
 }
@@ -218,11 +289,12 @@ int main(int argc, char** argv) {
         test_sampler();
         std::printf("kernels\n");
         test_kernels();
+        test_quantized_kernels();
         for (const char* k : {"scalar", "avx2"}) {
             if (!tw::kernels::select(k)) continue;
-            std::printf("forward pass against the NumPy reference (%s kernel)\n", k);
-            test_matches_reference(dir, "tiny");
-            test_matches_reference(dir, "tied");
+            std::printf("forward pass against the NumPy reference (%s kernels)\n", k);
+            for (const char* m : {"tiny", "tied", "tiny_q8", "tiny_q4", "tied_q4"})
+                test_matches_reference(dir, m);
         }
         std::printf("batching and threads\n");
         test_batch_and_threads(dir);

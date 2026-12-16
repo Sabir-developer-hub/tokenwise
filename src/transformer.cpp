@@ -35,7 +35,7 @@ const float* Transformer::forward(int token, int pos) {
     return forward_batch(&token, 1);
 }
 
-const float* Transformer::forward_batch(const int* tokens, int n) {
+const float* Transformer::forward_batch(const int* tokens, int n, float* all_logits) {
     const Config& c = model_.config;
     if (n <= 0) throw std::invalid_argument("no tokens to feed");
     for (int i = 0; i < n; ++i)
@@ -47,11 +47,22 @@ const float* Transformer::forward_batch(const int* tokens, int n) {
     for (int done = 0; done < n; done += last) {
         last = std::min(kMaxBatch, n - done);
         step(tokens + done, last);
+        if (all_logits) {
+            for (int t = 0; t < last; ++t)
+                ops::rmsnorm(xb_.data() + static_cast<size_t>(t) * c.dim,
+                             x_.data() + static_cast<size_t>(t) * c.dim, model_.norm, c.dim, c.norm_eps);
+            ops::matmul(all_logits + static_cast<size_t>(done) * c.vocab_size, model_.output, xb_.data(), last);
+        }
+    }
+    if (all_logits) {
+        const float* l = all_logits + static_cast<size_t>(n - 1) * c.vocab_size;
+        std::copy(l, l + c.vocab_size, logits_.begin());
+        return logits_.data();
     }
     // only the last position's logits are needed
     const float* x = x_.data() + static_cast<size_t>(last - 1) * c.dim;
     ops::rmsnorm(xb_.data(), x, model_.norm, c.dim, c.norm_eps);
-    ops::matvec(logits_.data(), model_.output, xb_.data(), c.vocab_size, c.dim);
+    ops::matmul(logits_.data(), model_.output, xb_.data(), 1);
     return logits_.data();
 }
 
@@ -64,9 +75,7 @@ void Transformer::step(const int* tokens, int n) {
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
     float *x = x_.data(), *xb = xb_.data(), *xb2 = xb2_.data();
 
-    for (int t = 0; t < n; ++t)
-        std::memcpy(x + static_cast<size_t>(t) * dim,
-                    model_.tok_embeddings + static_cast<size_t>(tokens[t]) * dim, dim * sizeof(float));
+    for (int t = 0; t < n; ++t) ops::row(x + static_cast<size_t>(t) * dim, model_.tok_embeddings, tokens[t]);
 
     for (int l = 0; l < c.n_layers; ++l) {
         const Layer& L = model_.layers[l];
@@ -77,9 +86,9 @@ void Transformer::step(const int* tokens, int n) {
         for (int t = 0; t < n; ++t)
             ops::rmsnorm(xb + static_cast<size_t>(t) * dim, x + static_cast<size_t>(t) * dim,
                          L.attn_norm, dim, c.norm_eps);
-        ops::matmul(q_.data(), L.wq, xb, n, qdim, dim);
-        ops::matmul(k_.data(), L.wk, xb, n, kv_dim, dim);
-        ops::matmul(v_.data(), L.wv, xb, n, kv_dim, dim);
+        ops::matmul(q_.data(), L.wq, xb, n);
+        ops::matmul(k_.data(), L.wk, xb, n);
+        ops::matmul(v_.data(), L.wv, xb, n);
         for (int t = 0; t < n; ++t) {
             float* k = k_.data() + static_cast<size_t>(t) * kv_dim;
             ops::rope(q_.data() + static_cast<size_t>(t) * qdim, c.n_heads, hd, pos0 + t, c.rope_theta);
@@ -110,17 +119,17 @@ void Transformer::step(const int* tokens, int n) {
                 }
             }
         });
-        ops::matmul(xb2, L.wo, xb, n, dim, qdim);
+        ops::matmul(xb2, L.wo, xb, n);
         ops::add(x, xb2, n * dim);
 
         // feed-forward (SwiGLU)
         for (int t = 0; t < n; ++t)
             ops::rmsnorm(xb + static_cast<size_t>(t) * dim, x + static_cast<size_t>(t) * dim,
                          L.ffn_norm, dim, c.norm_eps);
-        ops::matmul(hb_.data(), L.w_gate, xb, n, hidden, dim);
-        ops::matmul(hb2_.data(), L.w_up, xb, n, hidden, dim);
+        ops::matmul(hb_.data(), L.w_gate, xb, n);
+        ops::matmul(hb2_.data(), L.w_up, xb, n);
         ops::swiglu(hb_.data(), hb_.data(), hb2_.data(), n * hidden);
-        ops::matmul(xb2, L.w_down, hb_.data(), n, dim, hidden);
+        ops::matmul(xb2, L.w_down, hb_.data(), n);
         ops::add(x, xb2, n * dim);
     }
     next_pos_ = pos0 + n;

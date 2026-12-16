@@ -1,6 +1,7 @@
 """Export a Hugging Face Llama-family model to a .tw file: weights and tokenizer.
 
     python python/export_hf.py export HuggingFaceTB/SmolLM2-135M-Instruct models/smollm2-135m.tw
+    python python/export_hf.py export HuggingFaceTB/SmolLM2-135M-Instruct models/smollm2-q4.tw --quant q4_0 --embed q8_0
     python python/export_hf.py tokenizer-fixture tests/fixtures   # real tokenizer, tiny weights
 
 Reads safetensors directly (bf16, f16 or f32), so exporting needs numpy and
@@ -21,7 +22,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
-from reference import Config, random_weights, write_model  # noqa: E402
+from reference import Config, Quantized, quantize_weights, random_weights, write_model  # noqa: E402
 
 DEFAULT_REPO = "HuggingFaceTB/SmolLM2-135M-Instruct"
 
@@ -199,7 +200,8 @@ def tokenizer_blob(tok: dict, tok_cfg: dict, hf_cfg: dict) -> bytes:
 # ---------------------------------------------------------------- commands
 
 
-def export(repo: str, out: Path, revision: str | None) -> None:
+def export(repo: str, out: Path, revision: str | None, quant: str = "f32",
+           embed: str | None = None) -> None:
     src = download(repo, revision, weights=True)
     hf_cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
     cfg = config_from_hf(hf_cfg)
@@ -210,10 +212,14 @@ def export(repo: str, out: Path, revision: str | None) -> None:
     for f in sorted(src.glob("*.safetensors")):
         hf.update(read_safetensors(f))
     w = weights_from_hf(cfg, hf)
+    params = sum(a.size for a in w.values())
+    if quant != "f32":
+        w = quantize_weights(cfg, w, quant, embed)
     out.parent.mkdir(parents=True, exist_ok=True)
     write_model(out, cfg, w, extra={"tokenizer": blob})
-    params = sum(a.size for a in w.values())
-    print(f"{repo} -> {out}: {params / 1e6:.1f}M parameters, {out.stat().st_size / 1e6:.0f} MB")
+    kinds = sorted({v.kind if isinstance(v, Quantized) else "f32" for v in w.values()})
+    print(f"{repo} -> {out}: {params / 1e6:.1f}M parameters ({', '.join(kinds)}), "
+          f"{out.stat().st_size / 1e6:.0f} MB")
 
 
 def corpus(seed: int = 11) -> list[str]:
@@ -302,6 +308,10 @@ def main() -> None:
     ex.add_argument("repo")
     ex.add_argument("out", type=Path)
     ex.add_argument("--revision")
+    ex.add_argument("--quant", choices=["f32", "q8_0", "q4_0"], default="f32",
+                    help="format of the layers' weight matrices")
+    ex.add_argument("--embed", choices=["f32", "q8_0", "q4_0"],
+                    help="format of the embeddings (default: same as --quant)")
     fx = sub.add_parser("tokenizer-fixture", help="real tokenizer + tiny weights for tests")
     fx.add_argument("out", type=Path)
     fx.add_argument("--repo", default=DEFAULT_REPO)
@@ -309,7 +319,7 @@ def main() -> None:
     args = ap.parse_args()
     try:
         if args.cmd == "export":
-            export(args.repo, args.out, args.revision)
+            export(args.repo, args.out, args.revision, args.quant, args.embed)
         else:
             tokenizer_fixture(args.out, args.repo, args.revision)
     except Unsupported as e:

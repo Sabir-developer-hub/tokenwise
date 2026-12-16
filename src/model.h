@@ -29,7 +29,14 @@ struct Config {
     int kv_dim() const { return n_kv_heads * head_dim(); }
 };
 
-enum class DType : uint8_t { F32 = 0, U8 = 1 };
+// F32: plain floats. U8: raw bytes (the tokenizer). Q8_0 and Q4_0: weights in blocks of
+// 32 values, each block a float32 scale followed by 32 int8 values (Q8_0, 36 bytes) or 32
+// packed 4-bit values (Q4_0, 20 bytes); see python/reference.py for the exact layout.
+enum class DType : uint8_t { F32 = 0, U8 = 1, Q8_0 = 2, Q4_0 = 3 };
+
+constexpr int kBlock = 32;
+size_t row_bytes(DType t, size_t cols);  // bytes one row of `cols` values takes
+const char* dtype_name(DType t);
 
 struct Tensor {
     std::string name;
@@ -37,11 +44,22 @@ struct Tensor {
     std::vector<uint32_t> shape;
     const void* data = nullptr;
 
-    size_t nbytes() const { return numel() * (dtype == DType::F32 ? 4 : 1); }
+    size_t nbytes() const;
     size_t numel() const {
         size_t n = 1;
         for (auto d : shape) n *= d;
         return n;
+    }
+};
+
+// A weight matrix [rows, cols] in any of the matrix formats.
+struct Weight {
+    const void* data = nullptr;
+    DType type = DType::F32;
+    int rows = 0, cols = 0;
+
+    const uint8_t* row(int r) const {
+        return static_cast<const uint8_t*>(data) + static_cast<size_t>(r) * row_bytes(type, cols);
     }
 };
 
@@ -51,7 +69,10 @@ class ModelError : public std::runtime_error {
 };
 
 struct Layer {
-    const float *attn_norm, *wq, *wk, *wv, *wo, *ffn_norm, *w_gate, *w_up, *w_down;
+    const float* attn_norm;
+    Weight wq, wk, wv, wo;
+    const float* ffn_norm;
+    Weight w_gate, w_up, w_down;
 };
 
 class Model {
@@ -60,14 +81,15 @@ class Model {
 
     Config config;
     std::vector<Layer> layers;
-    const float* tok_embeddings = nullptr;
+    Weight tok_embeddings;
     const float* norm = nullptr;
-    const float* output = nullptr;  // == tok_embeddings when tied
+    Weight output;  // the embeddings again when they are tied
 
     const Tensor& tensor(const std::string& name) const;
     bool has(const std::string& name) const { return tensors_.count(name) != 0; }
     size_t bytes() const { return size_; }
     size_t parameters() const;
+    std::string formats() const;  // e.g. "q4_0 layers, q8_0 embeddings"
 
   private:
     // The file is memory-mapped: loading is instant, the OS pages weights in as they are
@@ -79,6 +101,7 @@ class Model {
     std::unordered_map<std::string, Tensor> tensors_;
 
     const float* expect(const std::string& name, std::vector<uint32_t> shape) const;
+    Weight matrix(const std::string& name, uint32_t rows, uint32_t cols) const;
 };
 
 }  // namespace tw

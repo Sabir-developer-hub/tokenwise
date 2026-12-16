@@ -2,3 +2,4 @@
 -r requirements.txt
 torch==2.16.*
 transformers==5.27.*
+pyarrow>=20
