@@ -1,0 +1,5 @@
+# export a Hugging Face model, and build the test fixtures
+numpy
+huggingface_hub
+tokenizers
+jinja2

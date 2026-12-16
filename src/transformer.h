@@ -11,7 +11,9 @@ namespace tw {
 
 class Transformer {
   public:
-    explicit Transformer(const Model& model);
+    // context: how many positions to keep keys and values for (0 = min(model's, 4096)).
+    explicit Transformer(const Model& model, int context = 0);
+    int context() const { return ctx_; }
 
     // Logits for the token after `token` at position `pos` (vocab_size floats, valid until
     // the next call). Positions must be fed in order, starting at 0.
@@ -25,6 +27,7 @@ class Transformer {
   private:
     const Model& model_;
     int next_pos_ = 0;
+    int ctx_ = 0;
     // working buffers
     std::vector<float> x_, xb_, xb2_, q_, k_, v_, att_, hb_, hb2_, logits_;
     // [layer][pos][kv_dim]

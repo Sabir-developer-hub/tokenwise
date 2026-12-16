@@ -85,14 +85,15 @@ Model Model::load(const std::string& path) {
         Tensor t;
         t.name = r.str(r.get<uint16_t>());
         auto dtype = r.get<uint8_t>();
-        if (dtype != 0) throw ModelError(t.name + ": unsupported dtype " + std::to_string(dtype));
+        if (dtype > 1) throw ModelError(t.name + ": unsupported dtype " + std::to_string(dtype));
+        t.dtype = static_cast<DType>(dtype);
         uint8_t ndim = r.get<uint8_t>();
         for (uint8_t d = 0; d < ndim; ++d) t.shape.push_back(r.get<uint32_t>());
         auto offset = r.get<uint64_t>();
         auto nbytes = r.get<uint64_t>();
-        if (offset % 64 != 0 || offset + nbytes > m.size_ || nbytes != t.numel() * 4)
+        if (offset % 64 != 0 || offset + nbytes > m.size_ || nbytes != t.nbytes())
             throw ModelError(t.name + ": bad offset or size");
-        t.data = reinterpret_cast<const float*>(m.buffer_.get() + offset);
+        t.data = m.buffer_.get() + offset;
         m.tensors_[t.name] = std::move(t);
     }
 
@@ -121,15 +122,17 @@ const Tensor& Model::tensor(const std::string& name) const {
 
 const float* Model::expect(const std::string& name, std::vector<uint32_t> shape) const {
     const Tensor& t = tensor(name);
+    if (t.dtype != DType::F32) throw ModelError(name + " must be float32");
     if (t.shape != shape)
         throw ModelError(name + " has shape " + shape_str(t.shape) + ", expected " +
                          shape_str(shape));
-    return t.data;
+    return static_cast<const float*>(t.data);
 }
 
 size_t Model::parameters() const {
     size_t n = 0;
-    for (const auto& [_, t] : tensors_) n += t.numel();
+    for (const auto& [_, t] : tensors_)
+        if (t.dtype == DType::F32) n += t.numel();
     return n;
 }
 

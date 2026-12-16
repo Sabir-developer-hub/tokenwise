@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 
 MAGIC, VERSION = b"TKWS", 1
-DTYPES = {"f32": 0}
+DTYPES = {"f32": 0, "u8": 1}
 
 
 @dataclass
@@ -135,26 +135,29 @@ def random_weights(cfg: Config, seed: int) -> dict:
 # ---------------------------------------------------------------- the .tw file
 
 
-def write_model(path: Path, cfg: Config, w: dict) -> None:
-    """Header, config, a table of named tensors, then 64-byte-aligned data."""
+def write_model(path: Path, cfg: Config, w: dict, extra: dict | None = None) -> None:
+    """Header, config, a table of named tensors, then 64-byte-aligned data.
+
+    `extra` holds byte blobs stored alongside the weights, such as the tokenizer.
+    """
     names = tensor_names(cfg)
     c = cfg
     head = MAGIC + struct.pack("<I", VERSION)
     head += struct.pack("<8I2f", c.dim, c.hidden_dim, c.n_layers, c.n_heads, c.n_kv_heads,
                         c.vocab_size, c.max_seq_len, c.tied_embeddings, c.rope_theta,
                         c.norm_eps)
-    head += struct.pack("<I", len(names))
-    entries = []
-    for name in names:
-        a = np.ascontiguousarray(w[name], dtype=np.float32)
-        entries.append((name, a))
+    head += struct.pack("<I", len(names) + len(extra or {}))
+    entries = [(name, np.ascontiguousarray(w[name], dtype=np.float32)) for name in names]
+    for name, blob in (extra or {}).items():
+        entries.append((name, np.frombuffer(bytes(blob), dtype=np.uint8)))
     table_size = sum(2 + len(n.encode()) + 2 + 4 * a.ndim + 16 for n, a in entries)
     offset = len(head) + table_size
     table, blobs = b"", []
     for name, a in entries:
         offset = (offset + 63) // 64 * 64
         nb = name.encode()
-        table += struct.pack("<H", len(nb)) + nb + struct.pack("<BB", DTYPES["f32"], a.ndim)
+        dtype = DTYPES["u8"] if a.dtype == np.uint8 else DTYPES["f32"]
+        table += struct.pack("<H", len(nb)) + nb + struct.pack("<BB", dtype, a.ndim)
         table += struct.pack(f"<{a.ndim}I", *a.shape) + struct.pack("<QQ", offset, a.nbytes)
         blobs.append((offset, a.tobytes()))
         offset += a.nbytes

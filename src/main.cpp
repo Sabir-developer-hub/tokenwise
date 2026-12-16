@@ -1,29 +1,56 @@
 // tokenwise command line.
 //
 //   tokenwise info MODEL.tw
-//   tokenwise generate MODEL.tw --tokens 1,2,3 [--steps 32] [--temp 0.8] [--top-p 0.9] [--seed 1]
+//   tokenwise generate MODEL.tw --prompt "Once upon a time" [--chat] [options]
+//   tokenwise chat MODEL.tw [options]
+//   tokenwise tokenize MODEL.tw --text "Hello"
+//   tokenwise logits MODEL.tw --tokens 1,2,3 --out logits.bin   (for checking against HF)
 //
-// Until the tokenizer lands (milestone 2), prompts and outputs are token ids.
+// options: --steps N  --temp T  --top-p P  --seed S  --ctx N  --system TEXT  --tokens IDS
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 #include "model.h"
 #include "sampler.h"
+#include "tokenizer.h"
 #include "transformer.h"
 
 namespace {
+
+using clock_type = std::chrono::steady_clock;
+
+struct Args {
+    std::string cmd, path, prompt, text, system, out;
+    std::vector<int> tokens;
+    bool chat = false, has_system = false;
+    int steps = 256, ctx = 0;
+    tw::SamplerOptions sampling;
+};
 
 int usage() {
     std::fprintf(stderr,
                  "usage:\n"
                  "  tokenwise info MODEL.tw\n"
-                 "  tokenwise generate MODEL.tw --tokens 1,2,3 [--steps N] [--temp T] "
-                 "[--top-p P] [--seed S]\n");
+                 "  tokenwise generate MODEL.tw (--prompt TEXT | --tokens IDS) [--chat] [options]\n"
+                 "  tokenwise chat MODEL.tw [options]\n"
+                 "  tokenwise tokenize MODEL.tw --text TEXT\n"
+                 "  tokenwise logits MODEL.tw --tokens IDS --out FILE\n"
+                 "options: --steps N  --temp T  --top-p P  --seed S  --ctx N  --system TEXT\n");
     return 2;
 }
 
@@ -35,9 +62,49 @@ std::vector<int> parse_tokens(const std::string& s) {
     return out;
 }
 
-int info(const tw::Model& m) {
+std::optional<tw::Tokenizer> load_tokenizer(const tw::Model& m) {
+    if (!m.has("tokenizer")) return std::nullopt;
+    const tw::Tensor& t = m.tensor("tokenizer");
+    return tw::Tokenizer::from_blob(static_cast<const uint8_t*>(t.data), t.nbytes());
+}
+
+const tw::Tokenizer& need_tokenizer(const std::optional<tw::Tokenizer>& tok) {
+    if (!tok) throw std::runtime_error("this model file has no tokenizer; use --tokens");
+    return *tok;
+}
+
+// One line of user input, as UTF-8 (the Windows console needs the wide-character API).
+bool read_line(std::string& line) {
+#ifdef _WIN32
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode;
+    if (GetConsoleMode(in, &mode)) {
+        std::wstring w;
+        wchar_t buf[512];
+        DWORD n = 0;
+        for (;;) {
+            if (!ReadConsoleW(in, buf, 512, &n, nullptr) || n == 0) return !w.empty();
+            w.append(buf, n);
+            if (w.back() == L'\n') break;
+        }
+        while (!w.empty() && (w.back() == L'\n' || w.back() == L'\r')) w.pop_back();
+        if (w.size() == 1 && w[0] == 26) return false;  // Ctrl+Z
+        const int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                            nullptr, 0, nullptr, nullptr);
+        line.assign(len, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), line.data(), len,
+                            nullptr, nullptr);
+        return true;
+    }
+#endif
+    if (!std::getline(std::cin, line)) return false;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    return true;
+}
+
+int info(const tw::Model& m, const std::optional<tw::Tokenizer>& tok) {
     const auto& c = m.config;
-    std::printf("parameters    %zu\n", m.parameters());
+    std::printf("parameters    %.1fM\n", m.parameters() / 1e6);
     std::printf("file size     %.1f MB\n", m.bytes() / 1e6);
     std::printf("dim           %d (head_dim %d)\n", c.dim, c.head_dim());
     std::printf("hidden_dim    %d\n", c.hidden_dim);
@@ -47,59 +114,173 @@ int info(const tw::Model& m) {
     std::printf("context       %d\n", c.max_seq_len);
     std::printf("rope_theta    %g\n", c.rope_theta);
     std::printf("tied output   %s\n", c.tied_embeddings ? "yes" : "no");
+    std::printf("tokenizer     %s\n",
+                tok ? (tok->has_chat() ? "byte-level BPE, chat format" : "byte-level BPE") : "none");
     return 0;
 }
 
-int generate(const tw::Model& m, const std::vector<int>& prompt, int steps,
-             tw::SamplerOptions opts) {
+struct Timing {
+    size_t prompt_tokens = 0, generated = 0;
+    double prefill = 0, decode = 0;
+    void print() const {
+        std::fprintf(stderr, "\n[prompt %zu tokens, %.1f tok/s | generated %zu tokens, %.1f tok/s]\n",
+                     prompt_tokens, prompt_tokens / (prefill > 0 ? prefill : 1e-9), generated,
+                     generated / (decode > 0 ? decode : 1e-9));
+    }
+};
+
+// Feed `prompt` after whatever the transformer already holds, then sample until a stop
+// token, the step limit or the end of the context, printing as it goes.
+void run(tw::Transformer& t, tw::Sampler& sampler, const std::vector<int>& prompt, int steps,
+         const tw::Tokenizer* tok, Timing& timing) {
+    const int vocab = t.model().config.vocab_size;
+    if (t.position() + static_cast<int>(prompt.size()) >= t.context())
+        throw std::length_error("the prompt does not fit in the context (raise --ctx)");
+    const auto t0 = clock_type::now();
+    const float* logits = nullptr;
+    for (int id : prompt) logits = t.forward(id, t.position());
+    const auto t1 = clock_type::now();
+    std::optional<tw::StreamDecoder> sd;
+    if (tok) sd.emplace(*tok);
+    int generated = 0;
+    while (generated < steps) {
+        const int next = sampler.sample(logits, vocab);
+        if (tok && tok->is_stop(next)) break;
+        ++generated;
+        if (sd) std::fputs(sd->push(next).c_str(), stdout);
+        else std::printf("%s%d", generated > 1 ? "," : "", next);
+        std::fflush(stdout);
+        if (t.position() >= t.context()) break;
+        logits = t.forward(next, t.position());
+    }
+    if (sd) std::fputs(sd->flush().c_str(), stdout);
+    const auto t2 = clock_type::now();
+    timing.prompt_tokens += prompt.size();
+    timing.generated += generated;
+    timing.prefill += std::chrono::duration<double>(t1 - t0).count();
+    timing.decode += std::chrono::duration<double>(t2 - t1).count();
+}
+
+int generate(const tw::Model& m, const std::optional<tw::Tokenizer>& tok, const Args& a) {
+    std::vector<int> prompt = a.tokens;
+    const tw::Tokenizer* text_tok = nullptr;
+    if (!a.prompt.empty()) {
+        text_tok = &need_tokenizer(tok);
+        if (a.chat) {
+            std::vector<tw::ChatMessage> msgs;
+            if (a.has_system) msgs.push_back({"system", a.system});
+            msgs.push_back({"user", a.prompt});
+            prompt = text_tok->chat_prompt(msgs);
+        } else {
+            prompt = text_tok->encode(a.prompt, false);
+            if (text_tok->bos() >= 0) prompt.insert(prompt.begin(), text_tok->bos());
+            std::fputs(a.prompt.c_str(), stdout);
+        }
+    }
     if (prompt.empty()) {
-        std::fprintf(stderr, "error: give at least one prompt token\n");
+        std::fprintf(stderr, "error: give --prompt or --tokens\n");
         return 2;
     }
-    tw::Transformer t(m);
-    tw::Sampler sampler(opts);
-    using clock = std::chrono::steady_clock;
-    const auto t0 = clock::now();
-    const float* logits = nullptr;
-    for (size_t i = 0; i < prompt.size(); ++i) logits = t.forward(prompt[i], static_cast<int>(i));
-    const auto t1 = clock::now();
-    int generated = 0;
-    for (; generated < steps && t.position() < m.config.max_seq_len; ++generated) {
-        int next = sampler.sample(logits, m.config.vocab_size);
-        std::printf("%s%d", generated ? "," : "", next);
-        std::fflush(stdout);
-        if (t.position() < m.config.max_seq_len) logits = t.forward(next, t.position());
-    }
-    const auto t2 = clock::now();
+    tw::Transformer t(m, a.ctx);
+    tw::Sampler sampler(a.sampling);
+    Timing timing;
+    run(t, sampler, prompt, a.steps, text_tok, timing);
     std::printf("\n");
-    const double prefill = std::chrono::duration<double>(t1 - t0).count();
-    const double decode = std::chrono::duration<double>(t2 - t1).count();
-    std::fprintf(stderr, "prompt: %zu tokens in %.3fs (%.1f tok/s) | generated: %d tokens in %.3fs (%.1f tok/s)\n",
-                 prompt.size(), prefill, prompt.size() / prefill, generated, decode,
-                 generated / decode);
+    timing.print();
     return 0;
+}
+
+int chat(const tw::Model& m, const std::optional<tw::Tokenizer>& tok, const Args& a) {
+    const auto& tk = need_tokenizer(tok);
+    if (!tk.has_chat()) throw std::runtime_error("this model has no chat format");
+    tw::Transformer t(m, a.ctx);
+    tw::Sampler sampler(a.sampling);
+#ifdef _WIN32
+    const char* quit = "Ctrl+Z then Enter";
+#else
+    const char* quit = "Ctrl+D";
+#endif
+    std::fprintf(stderr, "chat with a %.0fM-parameter model, context %d tokens. /reset starts over, %s quits.\n",
+                 m.parameters() / 1e6, t.context(), quit);
+    std::string line;
+    for (;;) {
+        std::fprintf(stderr, "\n> ");
+        if (!read_line(line)) break;
+        if (line == "/reset") {
+            t.reset();
+            std::fprintf(stderr, "(new conversation)\n");
+            continue;
+        }
+        if (line.empty()) continue;
+        // the cache keeps the conversation, so each turn only feeds the new message
+        const bool continuing = t.position() > 0;
+        std::vector<tw::ChatMessage> msgs;
+        if (!continuing && a.has_system) msgs.push_back({"system", a.system});
+        msgs.push_back({"user", line});
+        try {
+            Timing timing;
+            run(t, sampler, tk.chat_prompt(msgs, true, continuing), a.steps, &tk, timing);
+            for (int id : tk.end_of_turn())
+                if (t.position() < t.context()) t.forward(id, t.position());
+            timing.print();
+        } catch (const std::length_error&) {
+            std::fprintf(stderr, "\n(the context is full: /reset to start over)\n");
+        }
+    }
+    return 0;
+}
+
+int tokenize(const std::optional<tw::Tokenizer>& tok, const Args& a) {
+    const auto ids = need_tokenizer(tok).encode(a.text);
+    for (size_t i = 0; i < ids.size(); ++i) std::printf("%s%d", i ? "," : "", ids[i]);
+    std::printf("\n");
+    return 0;
+}
+
+// Logits at every position of --tokens, float32 [tokens][vocab], for comparing with
+// another implementation (python/check_hf.py).
+int logits(const tw::Model& m, const Args& a) {
+    if (a.tokens.empty() || a.out.empty()) return usage();
+    tw::Transformer t(m, static_cast<int>(a.tokens.size()) + 1);
+    std::ofstream f(a.out, std::ios::binary);
+    for (int id : a.tokens) {
+        const float* l = t.forward(id, t.position());
+        f.write(reinterpret_cast<const char*>(l),
+                static_cast<std::streamsize>(m.config.vocab_size * sizeof(float)));
+    }
+    return f ? 0 : 1;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+#endif
     if (argc < 3) return usage();
-    const std::string cmd = argv[1], path = argv[2];
-    std::vector<int> tokens;
-    int steps = 32;
-    tw::SamplerOptions opts;
+    Args a;
+    a.cmd = argv[1];
+    a.path = argv[2];
     for (int i = 3; i < argc; ++i) {
-        const std::string a = argv[i];
+        const std::string s = argv[i];
         auto value = [&]() -> std::string {
-            if (i + 1 >= argc) throw std::invalid_argument(a + " needs a value");
+            if (i + 1 >= argc) throw std::invalid_argument(s + " needs a value");
             return argv[++i];
         };
         try {
-            if (a == "--tokens") tokens = parse_tokens(value());
-            else if (a == "--steps") steps = std::stoi(value());
-            else if (a == "--temp") opts.temperature = std::stof(value());
-            else if (a == "--top-p") opts.top_p = std::stof(value());
-            else if (a == "--seed") opts.seed = std::stoull(value());
+            if (s == "--tokens") a.tokens = parse_tokens(value());
+            else if (s == "--prompt") a.prompt = value();
+            else if (s == "--text") a.text = value();
+            else if (s == "--out") a.out = value();
+            else if (s == "--system") {
+                a.system = value();
+                a.has_system = true;
+            } else if (s == "--chat") a.chat = true;
+            else if (s == "--steps") a.steps = std::stoi(value());
+            else if (s == "--ctx") a.ctx = std::stoi(value());
+            else if (s == "--temp") a.sampling.temperature = std::stof(value());
+            else if (s == "--top-p") a.sampling.top_p = std::stof(value());
+            else if (s == "--seed") a.sampling.seed = std::stoull(value());
             else return usage();
         } catch (const std::exception& e) {
             std::fprintf(stderr, "error: %s\n", e.what());
@@ -107,9 +288,13 @@ int main(int argc, char** argv) {
         }
     }
     try {
-        const tw::Model m = tw::Model::load(path);
-        if (cmd == "info") return info(m);
-        if (cmd == "generate") return generate(m, tokens, steps, opts);
+        const tw::Model m = tw::Model::load(a.path);
+        const auto tok = load_tokenizer(m);
+        if (a.cmd == "info") return info(m, tok);
+        if (a.cmd == "generate") return generate(m, tok, a);
+        if (a.cmd == "chat") return chat(m, tok, a);
+        if (a.cmd == "tokenize") return tokenize(tok, a);
+        if (a.cmd == "logits") return logits(m, a);
         return usage();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

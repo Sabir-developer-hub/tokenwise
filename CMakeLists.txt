@@ -13,7 +13,8 @@ else()
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
-add_library(tokenwise_core src/model.cpp src/ops.cpp src/transformer.cpp src/sampler.cpp)
+add_library(tokenwise_core src/model.cpp src/ops.cpp src/transformer.cpp src/sampler.cpp
+  src/tokenizer.cpp)
 target_include_directories(tokenwise_core PUBLIC src)
 
 add_executable(tokenwise src/main.cpp)
@@ -23,3 +24,7 @@ enable_testing()
 add_executable(test_engine tests/test_engine.cpp)
 target_link_libraries(test_engine PRIVATE tokenwise_core)
 add_test(NAME engine COMMAND test_engine ${CMAKE_SOURCE_DIR}/tests/fixtures)
+
+add_executable(test_tokenizer tests/test_tokenizer.cpp)
+target_link_libraries(test_tokenizer PRIVATE tokenwise_core)
+add_test(NAME tokenizer COMMAND test_tokenizer ${CMAKE_SOURCE_DIR}/tests/fixtures)

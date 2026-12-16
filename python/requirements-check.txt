@@ -1,0 +1,4 @@
+# compare tokenwise with the original model (python/check_hf.py)
+-r requirements.txt
+torch
+transformers

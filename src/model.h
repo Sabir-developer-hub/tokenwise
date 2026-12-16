@@ -29,14 +29,15 @@ struct Config {
     int kv_dim() const { return n_kv_heads * head_dim(); }
 };
 
-enum class DType : uint8_t { F32 = 0 };
+enum class DType : uint8_t { F32 = 0, U8 = 1 };
 
 struct Tensor {
     std::string name;
     DType dtype = DType::F32;
     std::vector<uint32_t> shape;
-    const float* data = nullptr;
+    const void* data = nullptr;
 
+    size_t nbytes() const { return numel() * (dtype == DType::F32 ? 4 : 1); }
     size_t numel() const {
         size_t n = 1;
         for (auto d : shape) n *= d;
@@ -64,6 +65,7 @@ class Model {
     const float* output = nullptr;  // == tok_embeddings when tied
 
     const Tensor& tensor(const std::string& name) const;
+    bool has(const std::string& name) const { return tensors_.count(name) != 0; }
     size_t bytes() const { return size_; }
     size_t parameters() const;
 

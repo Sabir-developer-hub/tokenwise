@@ -1,5 +1,6 @@
 #include "transformer.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -9,16 +10,17 @@
 
 namespace tw {
 
-Transformer::Transformer(const Model& model) : model_(model) {
+Transformer::Transformer(const Model& model, int context) : model_(model) {
     const Config& c = model.config;
-    const size_t cache = static_cast<size_t>(c.n_layers) * c.max_seq_len * c.kv_dim();
+    ctx_ = context > 0 ? std::min(context, c.max_seq_len) : std::min(c.max_seq_len, 4096);
+    const size_t cache = static_cast<size_t>(c.n_layers) * ctx_ * c.kv_dim();
     x_.resize(c.dim);
     xb_.resize(c.dim);
     xb2_.resize(c.dim);
     q_.resize(static_cast<size_t>(c.n_heads) * c.head_dim());
     k_.resize(c.kv_dim());
     v_.resize(c.kv_dim());
-    att_.resize(static_cast<size_t>(c.n_heads) * c.max_seq_len);
+    att_.resize(static_cast<size_t>(c.n_heads) * ctx_);
     hb_.resize(c.hidden_dim);
     hb2_.resize(c.hidden_dim);
     logits_.resize(c.vocab_size);
@@ -31,7 +33,7 @@ const float* Transformer::forward(int token, int pos) {
     if (token < 0 || token >= c.vocab_size)
         throw std::out_of_range("token " + std::to_string(token) + " is outside the vocabulary");
     if (pos != next_pos_) throw std::logic_error("positions must be fed in order");
-    if (pos >= c.max_seq_len) throw std::length_error("the sequence is longer than the model's context");
+    if (pos >= ctx_) throw std::length_error("the sequence is longer than the context");
 
     const int dim = c.dim, hd = c.head_dim(), kv_dim = c.kv_dim(), hidden = c.hidden_dim;
     const int group = c.n_heads / c.n_kv_heads;  // query heads that share one key/value head
@@ -42,7 +44,7 @@ const float* Transformer::forward(int token, int pos) {
 
     for (int l = 0; l < c.n_layers; ++l) {
         const Layer& L = model_.layers[l];
-        const size_t layer_off = static_cast<size_t>(l) * c.max_seq_len * kv_dim;
+        const size_t layer_off = static_cast<size_t>(l) * ctx_ * kv_dim;
 
         // attention
         ops::rmsnorm(xb_.data(), x, L.attn_norm, dim, c.norm_eps);
@@ -59,7 +61,7 @@ const float* Transformer::forward(int token, int pos) {
         for (int h = 0; h < c.n_heads; ++h) {
             const float* q = q_.data() + static_cast<size_t>(h) * hd;
             const int kvh = h / group;
-            float* att = att_.data() + static_cast<size_t>(h) * c.max_seq_len;
+            float* att = att_.data() + static_cast<size_t>(h) * ctx_;
             for (int t = 0; t <= pos; ++t) {
                 const float* k = kc + static_cast<size_t>(t) * kv_dim + kvh * hd;
                 float s = 0.0f;

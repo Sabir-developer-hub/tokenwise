@@ -15,9 +15,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install numpy
+      - run: pip install -r python/requirements.txt
       - name: Reference fixtures (NumPy)
         run: python python/reference.py fixture tests/fixtures
+      - name: Tokenizer fixture (SmolLM2's tokenizer, checked by Hugging Face tokenizers)
+        run: python python/export_hf.py tokenizer-fixture tests/fixtures
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
       - uses: seanmiddleditch/gha-setup-ninja@v5
