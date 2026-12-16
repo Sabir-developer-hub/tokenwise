@@ -1,4 +1,4 @@
-# compare tokenwise with the original model (python/check_hf.py)
+# compare tokenwise with the original model (python/check_hf.py); versions as tested
 -r requirements.txt
-torch
-transformers
+torch==2.16.*
+transformers==5.27.*
