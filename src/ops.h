@@ -1,5 +1,5 @@
-// The math of a transformer step. Plain loops for now: correctness first, then speed
-// (milestone 3 replaces matvec with threaded SIMD kernels behind the same signature).
+// The math of a transformer step. Matrix products run on the thread pool with the SIMD
+// kernel chosen for this CPU (kernels.h); the rest is cheap and stays plain.
 #pragma once
 
 #include <cstddef>
@@ -8,6 +8,11 @@ namespace tw::ops {
 
 // out[rows] = W[rows, cols] @ x[cols], W row-major.
 void matvec(float* out, const float* W, const float* x, int rows, int cols);
+
+// out[n, rows] = X[n, cols] @ W[rows, cols]^T: the same weights applied to n vectors.
+// Each weight row is read once and used for all n, which is what makes batched prompt
+// processing faster than feeding tokens one by one.
+void matmul(float* out, const float* W, const float* X, int n, int rows, int cols);
 
 // out = x / sqrt(mean(x^2) + eps) * weight
 void rmsnorm(float* out, const float* x, const float* weight, int n, float eps);

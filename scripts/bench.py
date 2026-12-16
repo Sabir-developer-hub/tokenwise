@@ -1,0 +1,130 @@
+"""Speed benchmark: what each optimisation of milestone 3 is worth.
+
+Runs the engine in a series of configurations, each adding one thing, and writes
+BENCHMARKS.md. Every number is the median of --reps runs, because a laptop's clock moves
+with temperature.
+
+    python scripts/bench.py models/smollm2-135m.tw --baseline path/to/tokenwise-m2.exe
+
+--baseline is a build of the milestone 2 engine (plain loops, one thread), for the
+"before" row. Prompt processing and generation are measured separately: generation reads
+every weight once per token (memory-bound), a batched prompt reuses each weight for many
+tokens (compute-bound), and they respond to different optimisations.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import platform
+import re
+import statistics
+import subprocess
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+EXE = ROOT / "build" / ("tokenwise.exe" if os.name == "nt" else "tokenwise")
+
+
+def prompt_tokens(n: int, vocab: int = 49152) -> list[int]:
+    out, r = [], 12345
+    for _ in range(n):  # the same pseudo-random sequence as `tokenwise bench`
+        r = (r * 6364136223846793005 + 1442695040888963407) % 2**64
+        out.append((r >> 33) % vocab)
+    return out
+
+
+def run_bench(model: Path, args: list[str], env: dict | None, prompt: int, steps: int) -> dict:
+    cmd = [str(EXE), "bench", str(model), "--prompt-len", str(prompt), "--steps", str(steps), *args]
+    out = subprocess.run(cmd, check=True, capture_output=True, text=True,
+                         env={**os.environ, **(env or {})}).stdout
+    kv = dict(re.findall(r"(\w+)=(\S+)", out))
+    return {"prefill": float(kv["prefill_tok_s"]), "decode": float(kv["decode_tok_s"]),
+            "load_ms": float(kv["load_ms"])}
+
+
+def run_baseline(exe: Path, model: Path, prompt: int, steps: int) -> dict:
+    ids = ",".join(map(str, prompt_tokens(prompt)))
+    t0 = time.perf_counter()
+    subprocess.run([str(exe), "info", str(model)], check=True, capture_output=True)
+    load_ms = (time.perf_counter() - t0) * 1000  # the M2 engine reads the whole file
+    err = subprocess.run([str(exe), "generate", str(model), "--tokens", ids, "--steps", str(steps)],
+                         check=True, capture_output=True, text=True).stderr
+    m = re.search(r"prompt \d+ tokens, ([\d.]+) tok/s \| generated \d+ tokens, ([\d.]+) tok/s", err)
+    return {"prefill": float(m.group(1)), "decode": float(m.group(2)), "load_ms": load_ms}
+
+
+def median_of(fn, reps: int) -> dict:
+    runs = [fn() for _ in range(reps)]
+    return {k: statistics.median(r[k] for r in runs) for k in runs[0]}
+
+
+def cpu_name() -> str:
+    if os.name == "nt":
+        try:
+            out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                  "(Get-CimInstance Win32_Processor).Name"],
+                                 capture_output=True, text=True, timeout=30).stdout.strip()
+            if out:
+                return out
+        except OSError:
+            pass
+    return platform.processor() or platform.machine()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("model", type=Path)
+    ap.add_argument("--baseline", type=Path, help="tokenwise binary built from milestone 2")
+    ap.add_argument("--prompt", type=int, default=64)
+    ap.add_argument("--steps", type=int, default=32)
+    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--out", type=Path, default=ROOT / "BENCHMARKS.md")
+    args = ap.parse_args()
+    hw = os.cpu_count() or 2
+
+    configs = [
+        ("portable C++ kernel, 1 thread, prompt fed token by token", ["--threads", "1", "--no-batch"], {"TOKENWISE_KERNEL": "scalar"}),
+        ("+ AVX2/FMA kernel", ["--threads", "1", "--no-batch"], None),
+        ("+ batched prompt (2x4 register tiles)", ["--threads", "1"], None),
+        (f"+ {hw // 2} threads (one per core)", ["--threads", str(hw // 2)], None),
+        (f"+ {hw} threads (one per hardware thread)", ["--threads", str(hw)], None),
+    ]
+    rows = []
+    if args.baseline:
+        r = median_of(lambda: run_baseline(args.baseline, args.model, args.prompt, args.steps), args.reps)
+        rows.append(("milestone 2: plain loops, 1 thread, file read into memory", r))
+        print(f"{rows[-1][0]:62} prefill {r['prefill']:6.1f}  decode {r['decode']:6.1f}  load {r['load_ms']:.0f} ms")
+    for name, extra, env in configs:
+        r = median_of(lambda: run_bench(args.model, extra, env, args.prompt, args.steps), args.reps)
+        rows.append((name, r))
+        print(f"{name:62} prefill {r['prefill']:6.1f}  decode {r['decode']:6.1f}  load {r['load_ms']:.0f} ms")
+
+    base = rows[0][1]
+    lines = [
+        "# Benchmarks", "",
+        f"SmolLM2-135M-Instruct (float32, 540 MB) on an **{cpu_name()}** laptop "
+        f"({hw} hardware threads), Windows, MSVC. Median of {args.reps} runs each; "
+        f"{args.prompt}-token prompt, then {args.steps} generated tokens. "
+        "Generated by `scripts/bench.py`.", "",
+        "Each row adds one change to the row above.", "",
+        "| configuration | prompt tok/s | generation tok/s | load |",
+        "|---|---|---|---|",
+    ]
+    for name, r in rows:
+        load = f"{r['load_ms']:.0f} ms" if r["load_ms"] >= 10 else f"{r['load_ms']:.1f} ms"
+        lines.append(f"| {name} | {r['prefill']:.1f} ({r['prefill'] / base['prefill']:.1f}x) "
+                     f"| {r['decode']:.1f} ({r['decode'] / base['decode']:.1f}x) | {load} |")
+    lines += [
+        "",
+        "Load is how long opening the model takes. The milestone 2 figure is the wall time of "
+        "`tokenwise info`, which reads the whole file. Milestone 3 memory-maps it, and pages "
+        "load as they are first used.",
+    ]
+    args.out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"-> {args.out}")
+
+
+if __name__ == "__main__":
+    main()

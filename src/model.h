@@ -70,10 +70,11 @@ class Model {
     size_t parameters() const;
 
   private:
-    struct Free {
-        void operator()(char* p) const;
-    };
-    std::unique_ptr<char[], Free> buffer_;
+    // The file is memory-mapped: loading is instant, the OS pages weights in as they are
+    // first used, and several processes running the same model share one copy.
+    struct Mapping;
+    std::shared_ptr<Mapping> map_;
+    const char* base_ = nullptr;
     size_t size_ = 0;
     std::unordered_map<std::string, Tensor> tensors_;
 

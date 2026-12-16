@@ -1,6 +1,8 @@
-// One forward step of a Llama-style decoder: feed a token at a position, get logits for
-// the next one. Keys and values of earlier positions are kept in a cache, so generating
-// n tokens costs n steps instead of n^2.
+// A Llama-style decoder. Feed tokens, get logits for the next one. Keys and values of
+// earlier positions stay in a cache, so generating n tokens costs n steps, not n^2.
+//
+// A prompt can go in as one batch (forward_batch): every layer then processes all its
+// positions together, reading each weight once per batch instead of once per token.
 #pragma once
 
 #include <vector>
@@ -13,23 +15,30 @@ class Transformer {
   public:
     // context: how many positions to keep keys and values for (0 = min(model's, 4096)).
     explicit Transformer(const Model& model, int context = 0);
-    int context() const { return ctx_; }
 
     // Logits for the token after `token` at position `pos` (vocab_size floats, valid until
     // the next call). Positions must be fed in order, starting at 0.
     const float* forward(int token, int pos);
 
+    // Feed n tokens at the next positions; logits for the token after the last one.
+    const float* forward_batch(const int* tokens, int n);
+
     // Forget the cached positions (start a new sequence).
     void reset() { next_pos_ = 0; }
     int position() const { return next_pos_; }
+    int context() const { return ctx_; }
     const Model& model() const { return model_; }
 
+    static constexpr int kMaxBatch = 64;
+
   private:
+    void step(const int* tokens, int n);  // n <= kMaxBatch; leaves the hidden states in x_
+
     const Model& model_;
     int next_pos_ = 0;
     int ctx_ = 0;
-    // working buffers
-    std::vector<float> x_, xb_, xb2_, q_, k_, v_, att_, hb_, hb2_, logits_;
+    // working buffers, one row per position in the batch
+    std::vector<float> x_, xb_, xb2_, q_, k_, v_, hb_, hb2_, logits_;
     // [layer][pos][kv_dim]
     std::vector<float> key_cache_, value_cache_;
 };

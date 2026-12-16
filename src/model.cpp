@@ -1,9 +1,18 @@
 #include "model.h"
 
 #include <cstring>
-#include <fstream>
-#include <new>
 #include <sstream>
+
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace tw {
 
@@ -47,19 +56,69 @@ std::string shape_str(const std::vector<uint32_t>& s) {
 
 }  // namespace
 
-void Model::Free::operator()(char* p) const { ::operator delete[](p, std::align_val_t(64)); }
+struct Model::Mapping {
+    const char* data = nullptr;
+    size_t size = 0;
+#ifdef _WIN32
+    HANDLE file = INVALID_HANDLE_VALUE, mapping = nullptr;
+#endif
+
+    explicit Mapping(const std::string& path) {
+#ifdef _WIN32
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        std::wstring wpath(static_cast<size_t>(wlen > 0 ? wlen : 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
+        file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) throw ModelError("cannot open " + path);
+        LARGE_INTEGER sz;
+        if (!GetFileSizeEx(file, &sz) || sz.QuadPart == 0) {
+            CloseHandle(file);
+            throw ModelError(path + " is empty or unreadable");
+        }
+        size = static_cast<size_t>(sz.QuadPart);
+        mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (mapping) data = static_cast<const char*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+        if (!data) {
+            if (mapping) CloseHandle(mapping);
+            CloseHandle(file);
+            throw ModelError("cannot map " + path);
+        }
+#else
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) throw ModelError("cannot open " + path);
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size == 0) {
+            ::close(fd);
+            throw ModelError(path + " is empty or unreadable");
+        }
+        size = static_cast<size_t>(st.st_size);
+        void* p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) throw ModelError("cannot map " + path);
+        data = static_cast<const char*>(p);
+#endif
+    }
+    ~Mapping() {
+#ifdef _WIN32
+        UnmapViewOfFile(data);
+        CloseHandle(mapping);
+        CloseHandle(file);
+#else
+        munmap(const_cast<char*>(data), size);
+#endif
+    }
+    Mapping(const Mapping&) = delete;
+    Mapping& operator=(const Mapping&) = delete;
+};
 
 Model Model::load(const std::string& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) throw ModelError("cannot open " + path);
     Model m;
-    m.size_ = static_cast<size_t>(f.tellg());
-    m.buffer_.reset(static_cast<char*>(::operator new[](m.size_, std::align_val_t(64))));
-    f.seekg(0);
-    if (!f.read(m.buffer_.get(), static_cast<std::streamsize>(m.size_)))
-        throw ModelError("cannot read " + path);
+    m.map_ = std::make_shared<Mapping>(path);
+    m.base_ = m.map_->data;
+    m.size_ = m.map_->size;
 
-    Reader r{m.buffer_.get(), m.size_};
+    Reader r{m.base_, m.size_};
     if (r.str(4) != std::string(kMagic, 4)) throw ModelError(path + " is not a .tw model");
     if (auto v = r.get<uint32_t>(); v != kVersion)
         throw ModelError("unsupported .tw version " + std::to_string(v));
@@ -93,7 +152,7 @@ Model Model::load(const std::string& path) {
         auto nbytes = r.get<uint64_t>();
         if (offset % 64 != 0 || offset + nbytes > m.size_ || nbytes != t.nbytes())
             throw ModelError(t.name + ": bad offset or size");
-        t.data = m.buffer_.get() + offset;
+        t.data = m.base_ + offset;
         m.tensors_[t.name] = std::move(t);
     }
 

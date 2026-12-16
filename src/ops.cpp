@@ -1,17 +1,43 @@
 #include "ops.h"
 
+#include "kernels.h"
+#include "threads.h"
+
 #include <algorithm>
 #include <cmath>
 
 namespace tw::ops {
 
 void matvec(float* out, const float* W, const float* x, int rows, int cols) {
-    for (int r = 0; r < rows; ++r) {
-        const float* w = W + static_cast<size_t>(r) * cols;
-        float acc = 0.0f;
-        for (int c = 0; c < cols; ++c) acc += w[c] * x[c];
-        out[r] = acc;
-    }
+    matmul(out, W, x, 1, rows, cols);
+}
+
+void matmul(float* out, const float* W, const float* X, int n, int rows, int cols) {
+    const auto& k = kernels::active();
+    // split by rows: each thread streams its own slice of the weights. Within a slice,
+    // 2 rows x 4 vectors at a time where possible, single dot products for the edges.
+    pool().parallel_for(rows, [&](int64_t begin, int64_t end) {
+        float tile[8];
+        int64_t r = begin;
+        for (; n >= 4 && r + 2 <= end; r += 2) {
+            const float* w = W + static_cast<size_t>(r) * cols;
+            int t = 0;
+            for (; t + 4 <= n; t += 4) {
+                k.tile(w, X + static_cast<size_t>(t) * cols, cols, tile);
+                for (int i = 0; i < 2; ++i)
+                    for (int j = 0; j < 4; ++j) out[static_cast<size_t>(t + j) * rows + r + i] = tile[i * 4 + j];
+            }
+            for (; t < n; ++t)
+                for (int i = 0; i < 2; ++i)
+                    out[static_cast<size_t>(t) * rows + r + i] =
+                        k.dot(w + static_cast<size_t>(i) * cols, X + static_cast<size_t>(t) * cols, cols);
+        }
+        for (; r < end; ++r) {
+            const float* w = W + static_cast<size_t>(r) * cols;
+            for (int t = 0; t < n; ++t)
+                out[static_cast<size_t>(t) * rows + r] = k.dot(w, X + static_cast<size_t>(t) * cols, cols);
+        }
+    }, 16);
 }
 
 void rmsnorm(float* out, const float* x, const float* weight, int n, float eps) {

@@ -9,7 +9,7 @@ $ tokenwise generate models/smollm2-135m.tw --chat --prompt "What is the capital
 The capital of France is Paris.
 ```
 
-**Status:** milestone 2 of 6 (see the [roadmap](#roadmap)). It runs [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) with its own tokenizer and chat format. It is still slow (plain single-threaded loops); speed is the next milestone.
+**Status:** milestone 3 of 6 (see the [roadmap](#roadmap)). It runs [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) with its own tokenizer and chat format, and matches Hugging Face token for token. On a 15 W laptop CPU it is **9.8x faster at generating and 40x faster at reading prompts** than the first working version.
 
 ## Why
 
@@ -62,19 +62,42 @@ The two test models cover grouped-query attention (8 query heads sharing 2 key/v
 
 Full table and the generated text: [`evals/hf_check.md`](evals/hf_check.md).
 
+## Speed
+
+Generating a token reads every weight once, so it is limited by memory bandwidth. Reading a prompt can reuse each weight for many tokens, so it is limited by arithmetic. They respond to different optimisations, so they are measured separately ([`BENCHMARKS.md`](BENCHMARKS.md), median of 3 runs, i7-1165G7 laptop):
+
+| configuration (each row adds one change) | prompt tok/s | generation tok/s |
+|---|---|---|
+| milestone 2: plain loops, 1 thread | 2.3 | 2.2 |
+| portable C++ kernel with 8 independent sums | 6.7 | 6.9 |
+| + AVX2/FMA kernel | 10.3 | 10.6 |
+| + batched prompt with 2x4 register tiles | 51.9 | 10.6 |
+| + 4 threads | 76.6 | 18.5 |
+| + 8 threads | **93.5 (40x)** | **21.5 (9.8x)** |
+
+- **SIMD kernels** (`src/kernels*.cpp`): AVX2 + FMA dot products with four accumulators, compiled in their own file and chosen at startup only if the CPU and OS support them. Otherwise a portable kernel runs, which the compiler can vectorise. `TOKENWISE_KERNEL=scalar` forces it. Both kernels pass the reference tests.
+- **Batched prompts** (`Transformer::forward_batch`): a prompt goes through each layer 64 positions at a time. A 2-row x 4-token tile kernel keeps 8 sums in registers, so each loaded value is used several times. This is the 5x jump in prompt speed with no change in generation speed.
+- **Threads** (`src/threads.*`): a fixed pool splits each matrix's rows across cores, and attention's (position, head) pairs across them too. Workers spin briefly before sleeping, because a token makes about 240 parallel calls. Each row is always computed the same way by one thread, so results are **bit-identical at any thread count**, which the tests check.
+- **Memory-mapped weights**: opening the 540 MB model takes about 1 ms instead of 1.2 s. The OS pages weights in on first use and shares them between processes.
+
+Batched and token-by-token processing agree to within 2e-6, and after all of this the engine still matches Hugging Face on every token (169/169, 163/163). The CPU ran at about 1.7 GHz under load (power-limited), so absolute speeds are modest. The ratios are what this table is for.
+
 ## What's inside
 
 | file | what it does |
 |---|---|
-| `src/model.*` | Loads the `.tw` file: header, model shape, a table of named tensors, 64-byte-aligned data. Checks every shape before use. |
-| `src/ops.*` | RMSNorm, rotary embeddings, softmax, SwiGLU, matrix-vector product |
-| `src/transformer.*` | One decoding step, with a KV cache, so each new token attends to the cached keys and values instead of recomputing them |
+| `src/model.*` | Memory-maps the `.tw` file: header, model shape, a table of named tensors, 64-byte-aligned data. Checks every shape before use. |
+| `src/ops.*` | RMSNorm, rotary embeddings, softmax, SwiGLU, threaded matrix products |
+| `src/kernels*.cpp` | AVX2/FMA and portable dot-product and 2x4 tile kernels, picked at runtime |
+| `src/threads.*` | Thread pool with deterministic splits |
+| `src/transformer.*` | Batched forward pass with a KV cache, so each new token attends to the cached keys and values instead of recomputing them |
 | `src/tokenizer.*` | Byte-level BPE: special tokens, digit splitting, the GPT-2 pattern, merges by rank; chat prompts; streaming decode that never splits a UTF-8 character |
 | `src/sampler.*` | Greedy, or temperature plus nucleus (top-p) sampling with a seeded generator, so runs repeat exactly |
 | `src/main.cpp` | `info`, `generate`, `chat`, `tokenize`, and `logits` (for comparisons) |
 | `python/reference.py` | The NumPy reference and the `.tw` writer |
 | `python/export_hf.py` | Hugging Face model to `.tw`: reads safetensors directly (bf16 too), converts the tokenizer, refuses architectures it can't run yet |
 | `python/check_hf.py` | Compares logits and greedy output with `transformers` |
+| `scripts/bench.py` | The speed table above |
 
 ## Build and run
 
@@ -94,6 +117,7 @@ python python/export_hf.py export HuggingFaceTB/SmolLM2-135M-Instruct models/smo
 ./build/tokenwise chat models/smollm2-135m.tw
 ./build/tokenwise generate models/smollm2-135m.tw --prompt "The three primary colors are" --steps 40
 ./build/tokenwise generate models/smollm2-135m.tw --chat --prompt "Write a haiku about the sea." --temp 0.7 --top-p 0.9
+./build/tokenwise bench models/smollm2-135m.tw --threads 8
 ```
 
 In `chat`, the KV cache keeps the conversation, so each turn only processes the new message. The exporter takes other Llama-family models too. It refuses the ones tokenwise can't run yet (biases in attention, RoPE scaling, a different head size, other tokenizer types) and says why.
@@ -102,7 +126,7 @@ In `chat`, the KV cache keeps the conversation, so each turn only processes the 
 
 - [x] **M1 Core engine**: model file and loader, Llama forward pass (RMSNorm, RoPE, grouped-query attention, KV cache, SwiGLU), sampling, checked against a NumPy reference
 - [x] **M2 Real model**: export a Hugging Face model (SmolLM2), its byte-level BPE tokenizer in C++, chat; tokens and logits match the original
-- [ ] **M3 Speed**: threads, AVX2/AVX-512 matrix-vector kernels, memory-mapped weights; tokens per second before and after
+- [x] **M3 Speed**: threads, AVX2/FMA kernels, batched prompts, memory-mapped weights; tokens per second before and after
 - [ ] **M4 Quantization**: 8-bit and 4-bit weights; speed and memory against the quality lost (perplexity)
 - [ ] **M5 Serving**: an OpenAI-compatible HTTP server with streaming, so [routewise](https://github.com/Sabir-developer-hub/routewise) can route to it
 - [ ] **M6 Benchmarks**: comparison with a reference runtime, and a write-up

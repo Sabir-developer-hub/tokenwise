@@ -5,8 +5,10 @@
 //   tokenwise chat MODEL.tw [options]
 //   tokenwise tokenize MODEL.tw --text "Hello"
 //   tokenwise logits MODEL.tw --tokens 1,2,3 --out logits.bin   (for checking against HF)
+//   tokenwise bench MODEL.tw [--prompt-len N] [--steps N] [--no-batch]
 //
 // options: --steps N  --temp T  --top-p P  --seed S  --ctx N  --system TEXT  --tokens IDS
+//          --threads N
 
 #include <chrono>
 #include <cstdio>
@@ -27,6 +29,8 @@
 
 #include "model.h"
 #include "sampler.h"
+#include "kernels.h"
+#include "threads.h"
 #include "tokenizer.h"
 #include "transformer.h"
 
@@ -37,8 +41,8 @@ using clock_type = std::chrono::steady_clock;
 struct Args {
     std::string cmd, path, prompt, text, system, out;
     std::vector<int> tokens;
-    bool chat = false, has_system = false;
-    int steps = 256, ctx = 0;
+    bool chat = false, has_system = false, no_batch = false;
+    int steps = 256, ctx = 0, threads = 0, prompt_len = 128;
     tw::SamplerOptions sampling;
 };
 
@@ -50,7 +54,9 @@ int usage() {
                  "  tokenwise chat MODEL.tw [options]\n"
                  "  tokenwise tokenize MODEL.tw --text TEXT\n"
                  "  tokenwise logits MODEL.tw --tokens IDS --out FILE\n"
-                 "options: --steps N  --temp T  --top-p P  --seed S  --ctx N  --system TEXT\n");
+                 "  tokenwise bench MODEL.tw [--prompt-len N] [--steps N] [--no-batch]\n"
+                 "options: --steps N  --temp T  --top-p P  --seed S  --ctx N  --system TEXT\n"
+                 "         --threads N (default: %d here)\n", tw::default_threads());
     return 2;
 }
 
@@ -137,8 +143,7 @@ void run(tw::Transformer& t, tw::Sampler& sampler, const std::vector<int>& promp
     if (t.position() + static_cast<int>(prompt.size()) >= t.context())
         throw std::length_error("the prompt does not fit in the context (raise --ctx)");
     const auto t0 = clock_type::now();
-    const float* logits = nullptr;
-    for (int id : prompt) logits = t.forward(id, t.position());
+    const float* logits = t.forward_batch(prompt.data(), static_cast<int>(prompt.size()));
     const auto t1 = clock_type::now();
     std::optional<tw::StreamDecoder> sd;
     if (tok) sd.emplace(*tok);
@@ -251,6 +256,33 @@ int logits(const tw::Model& m, const Args& a) {
     return f ? 0 : 1;
 }
 
+// Speed on synthetic tokens: prompt processing and generation, separately.
+int bench(const tw::Model& m, const Args& a, double load_ms) {
+    const int vocab = m.config.vocab_size, n = a.prompt_len;
+    std::vector<int> prompt(n);
+    uint64_t r = 12345;
+    for (auto& id : prompt) {  // fixed pseudo-random tokens, the same every run
+        r = r * 6364136223846793005ULL + 1442695040888963407ULL;
+        id = static_cast<int>((r >> 33) % static_cast<uint64_t>(vocab));
+    }
+    tw::Transformer t(m, n + a.steps + 1);
+    const auto t0 = clock_type::now();
+    const float* logits = nullptr;
+    if (a.no_batch)
+        for (int id : prompt) logits = t.forward(id, t.position());
+    else logits = t.forward_batch(prompt.data(), n);
+    const auto t1 = clock_type::now();
+    for (int i = 0; i < a.steps; ++i) logits = t.forward(tw::Sampler::argmax(logits, vocab), t.position());
+    const auto t2 = clock_type::now();
+    const double pre = std::chrono::duration<double>(t1 - t0).count();
+    const double dec = std::chrono::duration<double>(t2 - t1).count();
+    std::printf("kernel=%s threads=%d batch=%s load_ms=%.1f prompt=%d prefill_tok_s=%.2f "
+                "steps=%d decode_tok_s=%.2f\n",
+                tw::kernels::active().name, tw::pool().size(), a.no_batch ? "no" : "yes", load_ms,
+                n, n / pre, a.steps, a.steps / dec);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -278,6 +310,9 @@ int main(int argc, char** argv) {
             } else if (s == "--chat") a.chat = true;
             else if (s == "--steps") a.steps = std::stoi(value());
             else if (s == "--ctx") a.ctx = std::stoi(value());
+            else if (s == "--threads") a.threads = std::stoi(value());
+            else if (s == "--prompt-len") a.prompt_len = std::stoi(value());
+            else if (s == "--no-batch") a.no_batch = true;
             else if (s == "--temp") a.sampling.temperature = std::stof(value());
             else if (s == "--top-p") a.sampling.top_p = std::stof(value());
             else if (s == "--seed") a.sampling.seed = std::stoull(value());
@@ -288,8 +323,12 @@ int main(int argc, char** argv) {
         }
     }
     try {
+        if (a.threads > 0) tw::set_threads(a.threads);
+        const auto t0 = clock_type::now();
         const tw::Model m = tw::Model::load(a.path);
+        const double load_ms = std::chrono::duration<double, std::milli>(clock_type::now() - t0).count();
         const auto tok = load_tokenizer(m);
+        if (a.cmd == "bench") return bench(m, a, load_ms);
         if (a.cmd == "info") return info(m, tok);
         if (a.cmd == "generate") return generate(m, tok, a);
         if (a.cmd == "chat") return chat(m, tok, a);

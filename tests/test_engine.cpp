@@ -10,9 +10,11 @@
 #include <string>
 #include <vector>
 
+#include "kernels.h"
 #include "model.h"
 #include "ops.h"
 #include "sampler.h"
+#include "threads.h"
 #include "transformer.h"
 
 namespace {
@@ -122,6 +124,66 @@ void test_sampler() {
     CHECK(counts[0] == 0 && counts[2] == 0 && counts[1] > 800 && counts[3] > 800);
 }
 
+void test_kernels() {
+    // every kernel agrees with plain double-precision sums, at lengths that exercise the tails
+    std::vector<float> a(300), b(300);
+    for (int i = 0; i < 300; ++i) {
+        a[i] = std::sin(i * 0.37f);
+        b[i] = std::cos(i * 0.11f) * 0.5f;
+    }
+    for (const char* name : {"scalar", "avx2"}) {
+        if (!tw::kernels::select(name)) continue;
+        for (int n : {0, 1, 7, 8, 31, 32, 33, 64, 299, 300}) {
+            double want = 0;
+            for (int i = 0; i < n; ++i) want += static_cast<double>(a[i]) * b[i];
+            CHECK(std::fabs(tw::kernels::active().dot(a.data(), b.data(), n) - want) < 1e-4);
+        }
+        // the 2 x 4 tile equals eight separate dot products (rows of a, vectors of b)
+        for (int n : {1, 8, 13, 64}) {
+            float tile[8];
+            tw::kernels::active().tile(a.data(), b.data(), n, tile);
+            for (int r = 0; r < 2; ++r)
+                for (int t = 0; t < 4; ++t) {
+                    double want = 0;
+                    for (int i = 0; i < n; ++i) want += static_cast<double>(a[r * n + i]) * b[t * n + i];
+                    CHECK(std::fabs(tile[r * 4 + t] - want) < 1e-4);
+                }
+        }
+    }
+}
+
+// Batched prompt processing must give what feeding one token at a time gives, also when
+// the prompt is longer than one batch, and threads must not change a single bit.
+void test_batch_and_threads(const std::string& dir) {
+    const tw::Model m = tw::Model::load(dir + "/tiny.tw");
+    const int vocab = m.config.vocab_size, n = 150;  // more than two batches of 64
+    std::vector<int> tokens(n);
+    for (int i = 0; i < n; ++i) tokens[i] = (i * 37 + 11) % vocab;
+
+    auto run = [&](bool batched, int threads) {
+        tw::set_threads(threads);
+        tw::Transformer t(m);
+        const float* l = nullptr;
+        if (batched) l = t.forward_batch(tokens.data(), n);
+        else
+            for (int i = 0; i < n; ++i) l = t.forward(tokens[i], i);
+        std::vector<float> out(l, l + vocab);
+        // and one more decoding step on top of the cache
+        l = t.forward(5, n);
+        out.insert(out.end(), l, l + vocab);
+        return out;
+    };
+    const auto one = run(false, 1);
+    const auto batched = run(true, 1);
+    float worst = 0;
+    for (size_t i = 0; i < one.size(); ++i) worst = std::fmax(worst, std::fabs(one[i] - batched[i]));
+    std::printf("  batched vs one at a time (150 tokens): max |logit difference| = %.2e\n", worst);
+    CHECK(worst < 1e-5f);
+    CHECK(run(true, 4) == batched);   // bit for bit
+    CHECK(run(false, 3) == one);
+    tw::set_threads(tw::default_threads());
+}
+
 void test_errors(const std::string& dir) {
     auto throws = [](std::function<void()> f) {
         try {
@@ -154,9 +216,16 @@ int main(int argc, char** argv) {
         test_ops();
         std::printf("sampler\n");
         test_sampler();
-        std::printf("forward pass against the NumPy reference\n");
-        test_matches_reference(dir, "tiny");
-        test_matches_reference(dir, "tied");
+        std::printf("kernels\n");
+        test_kernels();
+        for (const char* k : {"scalar", "avx2"}) {
+            if (!tw::kernels::select(k)) continue;
+            std::printf("forward pass against the NumPy reference (%s kernel)\n", k);
+            test_matches_reference(dir, "tiny");
+            test_matches_reference(dir, "tied");
+        }
+        std::printf("batching and threads\n");
+        test_batch_and_threads(dir);
         std::printf("errors\n");
         test_errors(dir);
     } catch (const std::exception& e) {

@@ -180,7 +180,7 @@ def write_expected(path: Path, tokens: list[int], logits: np.ndarray,
 FIXTURES = {
     # a model in miniature with every feature: grouped-query attention, untied output
     "tiny": Config(dim=64, hidden_dim=172, n_layers=2, n_heads=8, n_kv_heads=2,
-                   vocab_size=256, max_seq_len=64),
+                   vocab_size=256, max_seq_len=160),
     # tied embeddings, plain multi-head attention, a different RoPE base
     "tied": Config(dim=48, hidden_dim=128, n_layers=3, n_heads=4, n_kv_heads=4,
                    vocab_size=128, max_seq_len=32, tied_embeddings=1, rope_theta=500000.0,
