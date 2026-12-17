@@ -31,8 +31,15 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
   endif()
 endif()
 
+# the OpenAI-compatible HTTP server
+add_library(tokenwise_server src/json.cpp src/http.cpp src/server.cpp)
+target_link_libraries(tokenwise_server PUBLIC tokenwise_core)
+if(WIN32)
+  target_link_libraries(tokenwise_server PUBLIC ws2_32)
+endif()
+
 add_executable(tokenwise src/main.cpp)
-target_link_libraries(tokenwise PRIVATE tokenwise_core)
+target_link_libraries(tokenwise PRIVATE tokenwise_server)
 
 enable_testing()
 add_executable(test_engine tests/test_engine.cpp)
@@ -42,3 +49,14 @@ add_test(NAME engine COMMAND test_engine ${CMAKE_SOURCE_DIR}/tests/fixtures)
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer PRIVATE tokenwise_core)
 add_test(NAME tokenizer COMMAND test_tokenizer ${CMAKE_SOURCE_DIR}/tests/fixtures)
+
+add_executable(test_server tests/test_server.cpp)
+target_link_libraries(test_server PRIVATE tokenwise_server)
+add_test(NAME server COMMAND test_server ${CMAKE_SOURCE_DIR}/tests/fixtures)
+
+# the API over real HTTP, from Python's standard library (no packages needed)
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  add_test(NAME http COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test_http.py
+           $<TARGET_FILE:tokenwise> ${CMAKE_SOURCE_DIR}/tests/fixtures/smol_tok.tw)
+endif()

@@ -7,6 +7,8 @@
 //   tokenwise logits MODEL.tw --tokens 1,2,3 --out logits.bin   (for checking against HF)
 //   tokenwise bench MODEL.tw [--prompt-len N] [--steps N] [--no-batch]
 //   tokenwise perplexity MODEL.tw --file TEXT [--window N] [--max-tokens N]
+//   tokenwise serve MODEL.tw [--host H] [--port P] [--name ID] [--max-queue N]
+//       OpenAI-compatible API; set TOKENWISE_API_KEY to require that key.
 //
 // options: --steps N  --temp T  --top-p P  --seed S  --ctx N  --system TEXT  --tokens IDS
 //          --threads N
@@ -31,7 +33,9 @@
 #include <windows.h>
 #endif
 
+#include "http.h"
 #include "model.h"
+#include "server.h"
 #include "sampler.h"
 #include "kernels.h"
 #include "threads.h"
@@ -43,10 +47,11 @@ namespace {
 using clock_type = std::chrono::steady_clock;
 
 struct Args {
-    std::string cmd, path, prompt, text, system, out, file;
+    std::string cmd, path, prompt, text, system, out, file, host = "127.0.0.1", name;
     std::vector<int> tokens;
     bool chat = false, has_system = false, no_batch = false;
     int steps = 256, ctx = 0, threads = 0, prompt_len = 128, window = 512, max_tokens = 0;
+    int port = 8080, max_queue = 8;
     tw::SamplerOptions sampling;
 };
 
@@ -58,6 +63,7 @@ int usage() {
                  "  tokenwise chat MODEL.tw [options]\n"
                  "  tokenwise tokenize MODEL.tw --text TEXT\n"
                  "  tokenwise logits MODEL.tw --tokens IDS --out FILE\n"
+                 "  tokenwise serve MODEL.tw [--host H] [--port P] [--name ID] [--max-queue N] [--ctx N]\n"
                  "  tokenwise bench MODEL.tw [--prompt-len N] [--steps N] [--no-batch]\n"
                  "  tokenwise perplexity MODEL.tw --file TEXT [--window N] [--max-tokens N]\n"
                  "options: --steps N  --temp T  --top-p P  --seed S  --ctx N  --system TEXT\n"
@@ -325,6 +331,33 @@ int perplexity(const tw::Model& m, const std::optional<tw::Tokenizer>& tok, cons
     return 0;
 }
 
+int serve(const tw::Model& m, const std::optional<tw::Tokenizer>& tok, const Args& a) {
+    const auto& tk = need_tokenizer(tok);
+    tw::api::Engine engine(m, tk, a.ctx);
+    tw::api::Options opts;
+    if (!a.name.empty()) {
+        opts.model_id = a.name;
+    } else {  // the file name without its folder and extension
+        std::string id = a.path.substr(a.path.find_last_of("/\\") + 1);
+        if (const size_t dot = id.rfind('.'); dot != std::string::npos && dot > 0) id.resize(dot);
+        opts.model_id = id;
+    }
+    opts.max_queue = a.max_queue;
+    if (const char* key = std::getenv("TOKENWISE_API_KEY")) opts.api_key = key;
+    tw::http::Options ho;
+    ho.host = a.host;
+    ho.port = a.port;
+    tw::http::Server server(ho, tw::api::make_handler(engine, opts));
+    server.listen();
+    std::fprintf(stderr, "tokenwise: serving %s (%.0fM parameters, %s, context %d, %d threads)%s\n",
+                 opts.model_id.c_str(), m.parameters() / 1e6, m.formats().c_str(), engine.context(),
+                 tw::pool().size(), opts.api_key.empty() ? "" : ", API key required");
+    std::fprintf(stderr, "listening on http://%s:%d/v1\n", a.host.c_str(), server.port());
+    std::fflush(stderr);
+    server.run();
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -358,6 +391,10 @@ int main(int argc, char** argv) {
             else if (s == "--file") a.file = value();
             else if (s == "--window") a.window = std::stoi(value());
             else if (s == "--max-tokens") a.max_tokens = std::stoi(value());
+            else if (s == "--host") a.host = value();
+            else if (s == "--port") a.port = std::stoi(value());
+            else if (s == "--name") a.name = value();
+            else if (s == "--max-queue") a.max_queue = std::stoi(value());
             else if (s == "--temp") a.sampling.temperature = std::stof(value());
             else if (s == "--top-p") a.sampling.top_p = std::stof(value());
             else if (s == "--seed") a.sampling.seed = std::stoull(value());
@@ -380,6 +417,7 @@ int main(int argc, char** argv) {
         if (a.cmd == "tokenize") return tokenize(tok, a);
         if (a.cmd == "logits") return logits(m, a);
         if (a.cmd == "perplexity") return perplexity(m, tok, a);
+        if (a.cmd == "serve") return serve(m, tok, a);
         return usage();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

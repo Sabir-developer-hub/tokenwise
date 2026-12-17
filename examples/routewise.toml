@@ -1,0 +1,32 @@
+# Route requests to a local tokenwise server with routewise
+# (https://github.com/Sabir-developer-hub/routewise), an OpenAI-compatible gateway.
+#
+#   tokenwise serve models/smollm2-135m-q8.tw --name smollm2-135m     # port 8080
+#   routewise serve --config examples/routewise.toml                   # port 4000
+#
+# Clients then ask routewise for "local". It goes to tokenwise; if tokenwise is busy
+# (503), down or failing, routewise falls back to the next target. Here that is
+# routewise's offline "fake" provider; in real use, a cloud model.
+
+db = "routewise-tokenwise.db"
+
+[[providers]]
+name = "tokenwise"
+kind = "openai"                # tokenwise speaks OpenAI chat completions
+base_url = "http://127.0.0.1:8080/v1"
+timeout = 120
+
+[[providers]]
+name = "fake"
+kind = "fake"                  # stands in for a cloud provider, so this works offline
+
+[reliability]
+retries = 0                    # a busy local model should hand over at once
+breaker_failures = 3
+breaker_cooldown = 30
+
+[cache]
+enabled = false
+
+[models.local]
+targets = ["tokenwise/smollm2-135m", "fake/echo"]

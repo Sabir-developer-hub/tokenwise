@@ -9,7 +9,7 @@ $ tokenwise generate models/smollm2-135m.tw --chat --prompt "What is the capital
 The capital of France is Paris.
 ```
 
-**Status:** milestone 4 of 6 (see the [roadmap](#roadmap)). It runs [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) with its own tokenizer and chat format, and matches Hugging Face token for token. On a 15 W laptop CPU it is **9.8x faster at generating and 40x faster at reading prompts** than the first working version. 8-bit weights make the model **3.5x smaller at +0.6% perplexity**.
+**Status:** milestone 5 of 6 (see the [roadmap](#roadmap)). It runs [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) with its own tokenizer and chat format, and matches Hugging Face token for token. On a 15 W laptop CPU it is **9.8x faster at generating and 40x faster at reading prompts** than the first working version. 8-bit weights make the model **3.5x smaller at +0.6% perplexity**. It serves an **OpenAI-compatible API** that the official `openai` client and [routewise](https://github.com/Sabir-developer-hub/routewise) talk to unchanged.
 
 ## Why
 
@@ -100,6 +100,39 @@ What this shows:
 - **Speed depends on what limits the CPU.** With 8 threads, memory traffic matters and smaller weights help. On one thread this 1.7 GHz core is limited by arithmetic, and the formats are about even, because 4-bit values cost extra work to unpack. Larger models, which stream more weights per token, are where quantization buys the most speed.
 - **Two first attempts that didn't work, measured and replaced.** Expanding quantized weights to float before multiplying made 8-bit and 4-bit *slower* than float32: 4x the arithmetic for each weight. Integer dot products fixed generation speed, but rounding the activations on one thread, with a rounding call the compiler did not inline, then halved prompt speed. Vectorising that rounding (`_mm256_round_ps`, bit-identical to the portable version, which the tests check) and splitting it across threads fixed it.
 
+## Serving
+
+`tokenwise serve` runs an OpenAI-compatible HTTP API. The server is written from scratch too: its own HTTP/1.1 on plain sockets and its own JSON parser, with no libraries.
+
+```
+$ tokenwise serve models/smollm2-135m-q8.tw --name smollm2-135m
+tokenwise: serving smollm2-135m (135M parameters, q8_0, context 4096, 8 threads)
+listening on http://127.0.0.1:8080/v1
+```
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="unused")
+for chunk in client.chat.completions.create(model="smollm2-135m", stream=True,
+        messages=[{"role": "user", "content": "What is the capital of France?"}]):
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+- **Endpoints:** `POST /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models`, `GET /health`. Responses can stream as server-sent events, and the usage report can be requested with `stream_options`.
+- **Parameters:** `temperature`, `top_p`, `seed`, `max_tokens` / `max_completion_tokens` and `stop` (up to 4 strings) work as in OpenAI's API. A stop string never reaches the client, even when it is split across tokens. Options it does not implement (`tools`, `n` > 1, `logprobs`, penalties, JSON mode) are refused with a 400 that says so, rather than silently ignored.
+- **The KV cache is kept between requests.** A chat client resends the whole conversation each turn, so only the new part has to be processed. In a two-turn chat with SmolLM2, the second request took 49 of its 64 prompt tokens from the cache. The count is reported as `usage.prompt_tokens_details.cached_tokens`, as OpenAI does.
+- **One request runs at a time; a few may queue (`--max-queue`, default 8).** Past that the server answers `503` with `Retry-After` at once, instead of letting clients time out. A client that hangs up mid-stream stops generation. Setting `TOKENWISE_API_KEY` makes `/v1` require that key. The server binds to `127.0.0.1` by default and sends no CORS headers, so web pages cannot call it.
+
+**With routewise.** [`examples/routewise.toml`](examples/routewise.toml) puts the local model behind routewise, with a cloud model (here routewise's offline stand-in) as the fallback. Tested on this laptop:
+
+| situation | answered by | attempts |
+|---|---|---|
+| a normal request, streamed or not | tokenwise | 1 |
+| 3 requests at once, with tokenwise allowing 1 running + 1 waiting | tokenwise, tokenwise, fallback | 1, 1, 2 |
+| tokenwise stopped | fallback | 2 |
+
+**How it is tested.** `tests/test_server.cpp` covers the JSON parser, request validation, stop strings and the engine. It checks that greedy output equals a plain generation loop, that answers from the cache match a fresh engine, and that streaming, cancelling and the limits work. `scripts/test_http.py` starts the real server and checks it over HTTP: response shapes, the stream format, keep-alive, malformed requests, API keys, a client that hangs up, and the official `openai` client when it is installed. Both run in CI.
+
 ## What's inside
 
 | file | what it does |
@@ -111,7 +144,10 @@ What this shows:
 | `src/transformer.*` | Batched forward pass with a KV cache, so each new token attends to the cached keys and values instead of recomputing them |
 | `src/tokenizer.*` | Byte-level BPE: special tokens, digit splitting, the GPT-2 pattern, merges by rank; chat prompts; streaming decode that never splits a UTF-8 character |
 | `src/sampler.*` | Greedy, or temperature plus nucleus (top-p) sampling with a seeded generator, so runs repeat exactly |
-| `src/main.cpp` | `info`, `generate`, `chat`, `tokenize`, and `logits` (for comparisons) |
+| `src/json.*` | Strict JSON parser and serializer (depth limit, surrogate pairs, invalid UTF-8 replaced on output) |
+| `src/http.*` | HTTP/1.1 server on Winsock or POSIX sockets: keep-alive, chunked streaming, size limits, timeouts |
+| `src/server.*` | The OpenAI API: request validation, the engine with its cross-request KV cache, stop strings, queueing |
+| `src/main.cpp` | `info`, `generate`, `chat`, `serve`, `tokenize`, `bench`, `perplexity`, and `logits` (for comparisons) |
 | `python/reference.py` | The NumPy reference and the `.tw` writer |
 | `python/export_hf.py` | Hugging Face model to `.tw`: reads safetensors directly (bf16 too), converts the tokenizer, refuses architectures it can't run yet |
 | `python/check_hf.py` | Compares logits and greedy output with `transformers` |
@@ -142,6 +178,11 @@ python python/export_hf.py export HuggingFaceTB/SmolLM2-135M-Instruct models/smo
 python python/export_hf.py export HuggingFaceTB/SmolLM2-135M-Instruct models/smollm2-135m-q8.tw --quant q8_0
 python python/get_wikitext.py
 ./build/tokenwise perplexity models/smollm2-135m-q8.tw --file evals/data/wikitext2-test.txt --max-tokens 8192
+
+# the OpenAI-compatible server (--host, --port, --name, --max-queue, --ctx)
+./build/tokenwise serve models/smollm2-135m-q8.tw --name smollm2-135m
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model": "smollm2-135m", "messages": [{"role": "user", "content": "Hi!"}]}'
 ```
 
 In `chat`, the KV cache keeps the conversation, so each turn only processes the new message. The exporter takes other Llama-family models too. It refuses the ones tokenwise can't run yet (biases in attention, RoPE scaling, a different head size, other tokenizer types) and says why.
@@ -152,7 +193,7 @@ In `chat`, the KV cache keeps the conversation, so each turn only processes the 
 - [x] **M2 Real model**: export a Hugging Face model (SmolLM2), its byte-level BPE tokenizer in C++, chat; tokens and logits match the original
 - [x] **M3 Speed**: threads, AVX2/FMA kernels, batched prompts, memory-mapped weights; tokens per second before and after
 - [x] **M4 Quantization**: 8-bit and 4-bit weights with integer kernels; size, speed and agreement against the quality lost (perplexity)
-- [ ] **M5 Serving**: an OpenAI-compatible HTTP server with streaming, so [routewise](https://github.com/Sabir-developer-hub/routewise) can route to it
+- [x] **M5 Serving**: an OpenAI-compatible HTTP server with streaming and a cross-request KV cache; [routewise](https://github.com/Sabir-developer-hub/routewise) routes to it and falls back when it is busy or down
 - [ ] **M6 Benchmarks**: comparison with a reference runtime, and a write-up
 
 MIT licensed.

@@ -276,7 +276,7 @@ def tokenizer_fixture(out: Path, repo: str, revision: str | None) -> None:
     hf_tok = HFTokenizer.from_file(str(src / "tokenizer.json"))
     blob = tokenizer_blob(tok, tok_cfg, hf_cfg)
     cfg = Config(dim=16, hidden_dim=32, n_layers=1, n_heads=2, n_kv_heads=1,
-                 vocab_size=hf_cfg["vocab_size"], max_seq_len=64, tied_embeddings=1)
+                 vocab_size=hf_cfg["vocab_size"], max_seq_len=256, tied_embeddings=1)
     out.mkdir(parents=True, exist_ok=True)
     write_model(out / "smol_tok.tw", cfg, random_weights(cfg, 3), extra={"tokenizer": blob})
 

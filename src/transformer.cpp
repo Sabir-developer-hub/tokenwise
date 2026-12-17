@@ -135,4 +135,9 @@ void Transformer::step(const int* tokens, int n) {
     next_pos_ = pos0 + n;
 }
 
+void Transformer::rewind(int pos) {
+    if (pos < 0 || pos > next_pos_) throw std::out_of_range("rewind past the cached positions");
+    next_pos_ = pos;
+}
+
 }  // namespace tw

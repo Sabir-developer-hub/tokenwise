@@ -3,3 +3,4 @@
 torch==2.16.*
 transformers==5.27.*
 pyarrow>=20
+openai>=2,<3  # scripts/test_http.py also runs the official client

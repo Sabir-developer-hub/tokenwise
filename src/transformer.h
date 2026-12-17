@@ -27,6 +27,9 @@ class Transformer {
 
     // Forget the cached positions (start a new sequence).
     void reset() { next_pos_ = 0; }
+    // Keep only the first `pos` cached positions; the next token goes at `pos`. A new
+    // prompt that shares a prefix with what is cached only has to process the rest.
+    void rewind(int pos);
     int position() const { return next_pos_; }
     int context() const { return ctx_; }
     const Model& model() const { return model_; }
